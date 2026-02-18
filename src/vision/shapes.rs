@@ -4,8 +4,6 @@
 use imageproc::contours::{find_contours, BorderType};
 use nalgebra::Point2;
 
-use crate::config::VisionConfig;
-use super::line_detect;
 
 // ---------------------------------------------------------------------------
 // 1. Contour extraction
@@ -756,98 +754,6 @@ pub fn find_bars_by_color(
     quads
 }
 
-// ---------------------------------------------------------------------------
-// 5b. Hough line-based bar detection
-// ---------------------------------------------------------------------------
-
-/// Find elongated bars using the Hough Line Transform.
-///
-/// This approach detects lines from edge pixels (which don't need to be
-/// connected), groups them by angle, finds parallel pairs at bar-width
-/// spacing, and reconstructs rectangles. Much more robust than contour-based
-/// detection for pixelated/fragmented edge maps.
-/// Maximum number of candidate rectangles to keep from Hough line detection.
-/// Beyond this count the O(n²) pair matching becomes too expensive and the
-/// results are almost certainly dominated by noise.
-const MAX_HOUGH_LINE_RECTS: usize = 50;
-
-pub fn find_bars_by_hough_lines(
-    edges: &image::GrayImage,
-    config: &VisionConfig,
-) -> Vec<Quadrilateral> {
-    // Scale vote threshold proportionally to image size so that larger images
-    // with more edge pixels need proportionally more votes for a line.
-    // The configured threshold is calibrated for a ~600px diagonal image.
-    let (w, h) = edges.dimensions();
-    let diag = ((w * w + h * h) as f32).sqrt();
-    let scaled_threshold = ((config.hough_line_vote_threshold as f32) * (diag / 600.0))
-        .max(10.0) as u32;
-
-    let lines = line_detect::hough_line_transform(
-        edges,
-        config.hough_line_rho_resolution,
-        config.hough_line_theta_steps,
-        scaled_threshold,
-    );
-
-    if lines.is_empty() {
-        return Vec::new();
-    }
-
-    let angle_tolerance = config.parallel_angle_tolerance_deg.to_radians();
-    let groups = line_detect::group_lines_by_angle(&lines, angle_tolerance);
-
-    let mut all_quads: Vec<Quadrilateral> = Vec::new();
-
-    // Expected bar width range: derive from min_quad_area and aspect ratio.
-    // A bar with area=min_quad_area and aspect=min_aspect_ratio has
-    // width = sqrt(area / aspect).
-    let min_width = (config.min_quad_area / config.max_aspect_ratio).sqrt().max(3.0);
-    let max_width = (config.min_quad_area / config.min_aspect_ratio).sqrt() * 4.0;
-    let width_range = (min_width, max_width);
-
-    // Minimum bar length.
-    let min_length = min_width * config.min_aspect_ratio;
-
-    for group in &groups {
-        let pairs = line_detect::find_parallel_line_pairs(group, width_range);
-        let quads = line_detect::reconstruct_rectangles(&pairs, edges, min_length);
-
-        for q in quads {
-            if q.area >= config.min_quad_area
-                && q.aspect_ratio >= config.min_aspect_ratio
-                && q.aspect_ratio <= config.max_aspect_ratio
-            {
-                all_quads.push(q);
-            }
-        }
-    }
-
-    // Deduplicate overlapping rects: NMS by centroid proximity and area overlap.
-    // Sort by area (descending) and suppress rects whose centroid is close to
-    // an already-kept rect with similar dimensions.
-    all_quads.sort_by(|a, b| b.area.partial_cmp(&a.area).unwrap_or(std::cmp::Ordering::Equal));
-    let mut kept: Vec<Quadrilateral> = Vec::new();
-    for q in all_quads {
-        let dominated = kept.iter().any(|k| {
-            let dist = (k.centroid() - q.centroid()).norm();
-            let avg_short = (k.short_axis_length() + q.short_axis_length()) / 2.0;
-            // Suppress if centroids are within one bar-width and lengths are similar.
-            dist < avg_short * 2.0
-                && (k.long_axis_length() - q.long_axis_length()).abs()
-                    / k.long_axis_length().max(1.0)
-                    < 0.3
-        });
-        if !dominated {
-            kept.push(q);
-        }
-        if kept.len() >= MAX_HOUGH_LINE_RECTS {
-            break;
-        }
-    }
-
-    kept
-}
 
 // ---------------------------------------------------------------------------
 // 6. Internal element detection

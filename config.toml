@@ -9,33 +9,6 @@ grim_output = ""
 target_fps = 60
 
 [vision]
-# Canny edge detection -- lower thresholds for soft game graphics
-canny_low_threshold = 20.0
-canny_high_threshold = 60.0
-gaussian_blur_sigma = 1.0
-
-# Hough circle transform (bite detection)
-hough_min_radius = 15
-hough_max_radius = 120
-hough_vote_threshold = 0.4
-
-# FRST (Fast Radial Symmetry Transform) for bite detection
-frst_alpha = 2.0
-frst_gradient_threshold = 10.0
-frst_spread_sigma = 2.0
-
-# Hough line transform (bar detection)
-hough_line_rho_resolution = 1.0
-hough_line_theta_steps = 180
-hough_line_vote_threshold = 50
-
-# Shape detection
-min_quad_area = 300.0
-min_aspect_ratio = 3.0
-max_aspect_ratio = 25.0
-parallel_angle_tolerance_deg = 10.0
-parallel_length_tolerance = 0.2
-
 # ROI tracking
 roi_padding = 0.2
 roi_loss_frames = 10
@@ -44,7 +17,7 @@ roi_loss_frames = 10
 velocity_smoothing = 0.3
 acceleration_smoothing = 0.3
 
-# YOLO object detection (empty = use classical pipeline)
+# YOLO object detection
 model_path = "models/detector.onnx"
 detection_confidence = 0.25
 model_input_size = 640

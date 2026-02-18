@@ -30,33 +30,6 @@ pub struct CaptureConfig {
 /// Vision processing configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VisionConfig {
-    // Canny edge detection
-    pub canny_low_threshold: f32,
-    pub canny_high_threshold: f32,
-    pub gaussian_blur_sigma: f32,
-
-    // Hough circle transform (bite detection)
-    pub hough_min_radius: u32,
-    pub hough_max_radius: u32,
-    pub hough_vote_threshold: f32,
-
-    // FRST (Fast Radial Symmetry Transform) for bite detection
-    pub frst_alpha: f32,
-    pub frst_gradient_threshold: f32,
-    pub frst_spread_sigma: f32,
-
-    // Hough line transform (bar detection)
-    pub hough_line_rho_resolution: f32,
-    pub hough_line_theta_steps: u32,
-    pub hough_line_vote_threshold: u32,
-
-    // Shape detection
-    pub min_quad_area: f32,
-    pub min_aspect_ratio: f32,
-    pub max_aspect_ratio: f32,
-    pub parallel_angle_tolerance_deg: f32,
-    pub parallel_length_tolerance: f32,
-
     // ROI tracking
     pub roi_padding: f32,
     pub roi_loss_frames: u32,
@@ -69,7 +42,7 @@ pub struct VisionConfig {
     pub color_hints: ColorHintsConfig,
 
     // YOLO object detection
-    /// Path to ONNX model file. Empty string = use classical pipeline.
+    /// Path to ONNX model file.
     pub model_path: String,
     /// Minimum confidence threshold for YOLO detections.
     pub detection_confidence: f32,
@@ -187,34 +160,6 @@ impl Default for CaptureConfig {
 impl Default for VisionConfig {
     fn default() -> Self {
         Self {
-            // Canny edge detection -- lower thresholds catch soft edges
-            // in anti-aliased game graphics
-            canny_low_threshold: 20.0,
-            canny_high_threshold: 60.0,
-            gaussian_blur_sigma: 1.0,
-
-            // Hough circle transform
-            hough_min_radius: 15,
-            hough_max_radius: 120,
-            hough_vote_threshold: 0.4,
-
-            // FRST
-            frst_alpha: 2.0,
-            frst_gradient_threshold: 10.0,
-            frst_spread_sigma: 2.0,
-
-            // Hough line transform
-            hough_line_rho_resolution: 1.0,
-            hough_line_theta_steps: 180,
-            hough_line_vote_threshold: 50,
-
-            // Shape detection
-            min_quad_area: 300.0,
-            min_aspect_ratio: 3.0,
-            max_aspect_ratio: 25.0,
-            parallel_angle_tolerance_deg: 10.0,
-            parallel_length_tolerance: 0.2,
-
             // ROI tracking
             roi_padding: 0.2,
             roi_loss_frames: 10,
@@ -304,7 +249,6 @@ mod tests {
         let config = config.unwrap();
         assert_eq!(config.capture.backend, "pipewire");
         assert_eq!(config.capture.target_fps, 60);
-        assert_eq!(config.vision.canny_low_threshold, 20.0);
         assert_eq!(config.brain.active, "heuristic");
     }
 
@@ -313,7 +257,6 @@ mod tests {
         let config = Config::default();
         assert_eq!(config.capture.backend, "pipewire");
         assert_eq!(config.capture.target_fps, 60);
-        assert_eq!(config.vision.canny_low_threshold, 20.0);
         assert_eq!(config.pid.kp, 2.0);
         assert_eq!(config.overlay.enabled, false);
         assert_eq!(config.brain.active, "heuristic");
