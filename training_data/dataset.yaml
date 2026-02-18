@@ -1,0 +1,12 @@
+# Auto-generated dataset config (YOLO-pose with 4 corner keypoints)
+path: /home/livia/idlefishing/training_data
+train: images/train
+val: images/val
+
+# 4 keypoints (corners: TL, TR, BR, BL), each with x,y,visibility (3D)
+kpt_shape: [4, 3]
+
+names:
+  0: bite
+  1: skillbar
+  2: progressbar

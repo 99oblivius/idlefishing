@@ -1,0 +1,17 @@
+/target
+
+# Training data and model artifacts
+archives/
+runs/
+training_data/images/
+training_data/labels/
+training_data/labels_raw/
+training_data/refinement_verify/
+training_data/*.cache
+debug_out/
+*.pt
+
+# Python
+__pycache__/
+*.pyc
+.venv/
