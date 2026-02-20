@@ -405,6 +405,10 @@ struct AnnotatorState {
     profiler: ProfilerState,
     /// Persistent annotator settings (training params, mode).
     annotator_config: crate::config::AnnotatorConfig,
+    /// Whether the human is currently pressing in the Agent fish area.
+    agent_pressing: bool,
+    /// Whether the pipeline is currently running (for Agent click-to-fish).
+    pipeline_running: bool,
 }
 
 const CLASS_NAMES: [&str; 3] = ["bite", "skillbar", "progressbar"];
@@ -696,6 +700,8 @@ impl AnnotatorState {
             training_mode,
             profiler,
             annotator_config,
+            agent_pressing: false,
+            pipeline_running: false,
         }
     }
 
@@ -3994,12 +4000,75 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
     drawing_area.set_vexpand(true);
     drawing_area.set_hexpand(true);
 
+    // Human override channel for Agent mode click-to-fish
+    let human_override_tx: Rc<RefCell<Option<std::sync::mpsc::Sender<bool>>>> =
+        Rc::new(RefCell::new(None));
+
+    // Standalone input client for Agent click-to-fish (works without pipeline)
+    let agent_input: Rc<RefCell<Option<crate::input::InputClient>>> =
+        Rc::new(RefCell::new(None));
+
     // Draw callback
     {
         let state = Rc::clone(&state);
         drawing_area.set_draw_func(move |_area, cr, width, height| {
             draw_annotator(cr, width as f64, height as f64, &state.borrow());
         });
+    }
+
+    // --- Agent mode: click-to-fish gesture ---
+    {
+        let state_press = Rc::clone(&state);
+        let human_tx_press = Rc::clone(&human_override_tx);
+        let input_press = Rc::clone(&agent_input);
+        let da_press = drawing_area.clone();
+        let state_release = Rc::clone(&state);
+        let human_tx_release = Rc::clone(&human_override_tx);
+        let input_release = Rc::clone(&agent_input);
+        let da_release = drawing_area.clone();
+        let gesture = gtk4::GestureClick::new();
+        gesture.set_button(1); // left click only
+        gesture.connect_pressed(move |_gesture, _n_press, _x, _y| {
+            let st = state_press.borrow();
+            if st.training_mode != TrainingMode::Agent || !st.pipeline_running {
+                return;
+            }
+            drop(st);
+            // Lazy-init input client
+            let mut inp = input_press.borrow_mut();
+            if inp.is_none() {
+                let cfg = crate::config::Config::load(PathBuf::from("config.toml"))
+                    .unwrap_or_default();
+                *inp = crate::input::InputClient::new(&cfg.overlay.window_title).ok();
+            }
+            if let Some(ref mut client) = *inp {
+                let _ = client.press();
+            }
+            // Also feed brain override channel (when pipeline is running)
+            if let Some(ref tx) = *human_tx_press.borrow() {
+                let _ = tx.send(true);
+            }
+            state_press.borrow_mut().agent_pressing = true;
+            da_press.queue_draw();
+        });
+
+        gesture.connect_released(move |_gesture, _n_press, _x, _y| {
+            let st = state_release.borrow();
+            if st.training_mode != TrainingMode::Agent || !st.pipeline_running {
+                return;
+            }
+            drop(st);
+            if let Some(ref mut client) = *input_release.borrow_mut() {
+                let _ = client.release();
+            }
+            if let Some(ref tx) = *human_tx_release.borrow() {
+                let _ = tx.send(false);
+            }
+            state_release.borrow_mut().agent_pressing = false;
+            da_release.queue_draw();
+        });
+
+        drawing_area.add_controller(gesture);
     }
 
     // --- Mouse event controllers ---
@@ -4378,6 +4447,15 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
     overlay_btn.set_sensitive(false);
     settings_pop_box.append(&overlay_btn);
 
+    // Brain automation toggle
+    let brain_toggle = gtk4::CheckButton::with_label("Brain");
+    brain_toggle.set_tooltip_text(Some("Enable neural brain automation"));
+    {
+        let cfg_for_brain = crate::config::Config::load(PathBuf::from("config.toml")).unwrap_or_default();
+        brain_toggle.set_active(cfg_for_brain.brain.active == "neural");
+    }
+    settings_pop_box.append(&brain_toggle);
+
     settings_popover.set_child(Some(&settings_pop_box));
     run_settings_btn.set_popover(Some(&settings_popover));
 
@@ -4403,8 +4481,8 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
     let mode_profiler_btn = gtk4::Button::with_label("Profiler");
     mode_profiler_btn.set_tooltip_text(Some("Bar analysis scalar labeling"));
     let mode_agent_btn = gtk4::Button::with_label("Agent");
-    mode_agent_btn.set_tooltip_text(Some("Gameplay RL training (not yet implemented)"));
-    mode_agent_btn.set_sensitive(false);
+    mode_agent_btn.set_tooltip_text(Some("Neural brain settings and live training stats"));
+    mode_agent_btn.set_sensitive(true);
     mode_pop_box.append(&mode_detector_btn);
     mode_pop_box.append(&mode_profiler_btn);
     mode_pop_box.append(&mode_agent_btn);
@@ -4548,9 +4626,15 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
         let bar_value_label_for_run = bar_value_label.clone();
         let profiler_flag_for_run = profiler_capture_flag.clone();
         let profiler_tx_for_run = profiler_capture_tx.clone();
+        let brain_toggle_for_run = brain_toggle.clone();
+        let human_override_tx_for_run = Rc::clone(&human_override_tx);
+        let state_for_run = Rc::clone(&state);
+        let da_for_run = drawing_area.clone();
         run_btn.connect_toggled(move |btn| {
             if btn.is_active() {
                 btn.set_label("Stop");
+                state_for_run.borrow_mut().pipeline_running = true;
+                da_for_run.queue_draw();
                 let flag = Arc::new(Mutex::new(false));
                 *pipeline_shutdown_ref.borrow_mut() = Some(flag.clone());
 
@@ -4559,8 +4643,13 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                 overlay_btn.set_sensitive(true);
 
                 // Fresh config read — sliders sync to whatever is on disk.
-                let config_for_conf = crate::config::Config::load(PathBuf::from("config.toml"))
+                let mut config_for_conf = crate::config::Config::load(PathBuf::from("config.toml"))
                     .unwrap_or_default();
+                config_for_conf.brain.active = if brain_toggle_for_run.is_active() {
+                    "neural".to_string()
+                } else {
+                    "off".to_string()
+                };
                 let bite_val = config_for_conf.vision.bite_confidence
                     .unwrap_or(config_for_conf.vision.detection_confidence);
                 let bar_val = config_for_conf.vision.bar_confidence
@@ -4591,6 +4680,11 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
 
                 let profiler_flag = profiler_flag_for_run.clone();
                 let profiler_tx = profiler_tx_for_run.clone();
+
+                // Create human override channel for click-to-fish
+                let (ho_tx, ho_rx) = std::sync::mpsc::channel::<bool>();
+                *human_override_tx_for_run.borrow_mut() = Some(ho_tx);
+
                 let handle = std::thread::Builder::new()
                     .name("pipeline-bg".into())
                     .spawn(move || {
@@ -4620,7 +4714,7 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
 
                             if let Err(e) = crate::runtime::run_async(
                                 config, otx, shutdown_watch_rx, bite_atomic, bar_atomic,
-                                profiler_flag, profiler_tx,
+                                profiler_flag, profiler_tx, Some(ho_rx),
                             ).await {
                                 tracing::error!("Pipeline error: {}", e);
                             }
@@ -4645,6 +4739,9 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                 *overlay_rx_ref.borrow_mut() = None;
                 *bite_conf_ref.borrow_mut() = None;
                 *bar_conf_ref.borrow_mut() = None;
+                *human_override_tx_for_run.borrow_mut() = None;
+                state_for_run.borrow_mut().pipeline_running = false;
+                da_for_run.queue_draw();
                 // Close overlay window if open
                 if let Some(win) = overlay_window_ref.borrow_mut().take() {
                     win.close();
@@ -4859,6 +4956,23 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
         });
     }
 
+    // Brain toggle: persist active brain to config
+    {
+        let brain_toggle = brain_toggle.clone();
+        brain_toggle.connect_toggled(move |btn| {
+            if let Ok(mut cfg) = crate::config::Config::load(PathBuf::from("config.toml")) {
+                cfg.brain.active = if btn.is_active() {
+                    "neural".to_string()
+                } else {
+                    "off".to_string()
+                };
+                if let Err(e) = cfg.save("config.toml") {
+                    tracing::warn!("Failed to save brain toggle: {:#}", e);
+                }
+            }
+        });
+    }
+
     // (Training + Collection dialog buttons are wired up after update_ui is defined below)
 
     // --- Slider handlers (wired after toolbar is assembled) ---
@@ -4995,6 +5109,11 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
         let collect_btn = collect_btn.clone();
         let profiler_collect_btn = profiler_collect_btn.clone();
         let training_btn = training_btn.clone();
+        let image_menu_btn = image_menu_btn.clone();
+        let status_label = status_label.clone();
+        let ccw_label = ccw_label.clone();
+        let prev_btn = prev_btn.clone();
+        let next_btn = next_btn.clone();
         let da = drawing_area.clone();
         move |mode: TrainingMode| {
             {
@@ -5044,6 +5163,11 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                     collect_btn.set_visible(true);
                     profiler_collect_btn.set_visible(false);
                     training_btn.set_visible(true);
+                    image_menu_btn.set_visible(true);
+                    status_label.set_visible(true);
+                    ccw_label.set_visible(true);
+                    prev_btn.set_visible(true);
+                    next_btn.set_visible(true);
                 }
                 TrainingMode::Profiler => {
                     mode_menu_btn.set_label("Profiler");
@@ -5051,6 +5175,11 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                     collect_btn.set_visible(false);
                     profiler_collect_btn.set_visible(true);
                     training_btn.set_visible(true);
+                    image_menu_btn.set_visible(true);
+                    status_label.set_visible(true);
+                    ccw_label.set_visible(true);
+                    prev_btn.set_visible(true);
+                    next_btn.set_visible(true);
                 }
                 TrainingMode::Agent => {
                     mode_menu_btn.set_label("Agent");
@@ -5058,6 +5187,11 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                     collect_btn.set_visible(false);
                     profiler_collect_btn.set_visible(false);
                     training_btn.set_visible(false);
+                    image_menu_btn.set_visible(false);
+                    status_label.set_visible(false);
+                    ccw_label.set_visible(false);
+                    prev_btn.set_visible(false);
+                    next_btn.set_visible(false);
                 }
             }
             update_ui();
@@ -5082,6 +5216,14 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
             switch(TrainingMode::Profiler);
         });
     }
+    {
+        let switch = switch_mode.clone();
+        let popover = mode_popover.clone();
+        mode_agent_btn.connect_clicked(move |_| {
+            popover.popdown();
+            switch(TrainingMode::Agent);
+        });
+    }
 
     // Apply initial mode UI state from persisted config
     {
@@ -5101,6 +5243,11 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                 mode_menu_btn.set_label("Agent");
                 collect_btn.set_visible(false);
                 training_btn.set_visible(false);
+                image_menu_btn.set_visible(false);
+                status_label.set_visible(false);
+                ccw_label.set_visible(false);
+                prev_btn.set_visible(false);
+                next_btn.set_visible(false);
             }
         }
     }
@@ -5690,6 +5837,11 @@ fn draw_annotator(cr: &cairo::Context, width: f64, height: f64, state: &Annotato
         return;
     }
 
+    if state.training_mode == TrainingMode::Agent {
+        draw_agent_page(cr, width, height, state);
+        return;
+    }
+
     if state.images.is_empty() {
         cr.set_source_rgb(1.0, 1.0, 1.0);
         cr.select_font_face("monospace", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
@@ -5986,4 +6138,144 @@ fn draw_profiler(cr: &cairo::Context, width: f64, height: f64, state: &Annotator
     let onion_tag = if profiler.show_onion { "O:on" } else { "O:off" };
     cr.move_to(8.0, height - 8.0);
     let _ = cr.show_text(&format!("{}  {}", profiler.active_scalar.label(), onion_tag));
+}
+
+/// Draw the Agent training page: settings/stats at top, click-to-fish below.
+fn draw_agent_page(cr: &cairo::Context, width: f64, height: f64, state: &AnnotatorState) {
+    let font = "monospace";
+    let title_size = 16.0;
+    let label_size = 13.0;
+    let line_h = 20.0;
+    let pad = 20.0;
+    let col_w = width / 2.0;
+
+    // Dark background
+    cr.set_source_rgb(0.12, 0.12, 0.14);
+    cr.rectangle(0.0, 0.0, width, height);
+    let _ = cr.fill();
+
+    // --- Left column: Settings ---
+    let mut y = pad;
+    let x = pad;
+
+    cr.select_font_face(font, cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    cr.set_font_size(title_size);
+    cr.set_source_rgb(0.9, 0.9, 0.9);
+    cr.move_to(x, y + title_size);
+    let _ = cr.show_text("Neural Brain Settings");
+    y += title_size + line_h;
+
+    cr.select_font_face(font, cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+    cr.set_font_size(label_size);
+
+    let neural = crate::config::Config::load(std::path::PathBuf::from("config.toml"))
+        .map(|c| c.neural)
+        .unwrap_or_default();
+    let training = crate::config::Config::load(std::path::PathBuf::from("config.toml"))
+        .map(|c| c.training)
+        .unwrap_or_default();
+
+    let settings = [
+        ("Learning rate", format!("{:.4}", training.learning_rate)),
+        ("EMA fast \u{03c4}", format!("{:.3}s", neural.ema_fast_tau)),
+        ("EMA medium \u{03c4}", format!("{:.3}s", neural.ema_medium_tau)),
+        ("EMA slow \u{03c4}", format!("{:.3}s", neural.ema_slow_tau)),
+        ("Train interval", format!("{} frames", neural.train_interval)),
+        ("Override weight", format!("{:.1}", training.human_override_weight)),
+        ("Replay buffer", format!("{}", training.replay_buffer_capacity)),
+        ("Batch size", format!("{}", training.batch_size)),
+        ("Save interval", format!("{}s", neural.save_interval_secs)),
+        ("Hidden layers", format!("{} \u{2192} {}", neural.hidden1, neural.hidden2)),
+    ];
+
+    for (label, value) in &settings {
+        cr.set_source_rgb(0.6, 0.6, 0.7);
+        cr.move_to(x, y + label_size);
+        let _ = cr.show_text(label);
+        cr.set_source_rgb(0.9, 0.9, 0.9);
+        cr.move_to(x + 180.0, y + label_size);
+        let _ = cr.show_text(value);
+        y += line_h;
+    }
+
+    // --- Right column: Live Stats ---
+    let mut y2 = pad;
+    let x2 = col_w + pad;
+
+    cr.select_font_face(font, cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    cr.set_font_size(title_size);
+    cr.set_source_rgb(0.9, 0.9, 0.9);
+    cr.move_to(x2, y2 + title_size);
+    let _ = cr.show_text("Live Stats");
+    y2 += title_size + line_h;
+
+    cr.select_font_face(font, cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+    cr.set_font_size(label_size);
+
+    let brain_cfg = crate::config::Config::load(std::path::PathBuf::from("config.toml"))
+        .map(|c| c.brain)
+        .unwrap_or_default();
+    let model_exists = std::path::Path::new(&brain_cfg.model_path).exists();
+
+    let stats = [
+        ("Model status", if model_exists { "loaded" } else { "fresh" }.to_string()),
+        ("Weight file", brain_cfg.model_path.clone()),
+        ("Active brain", brain_cfg.active.clone()),
+        ("Pipeline", if state.pipeline_running { "running" } else { "stopped" }.to_string()),
+    ];
+
+    for (label, value) in &stats {
+        cr.set_source_rgb(0.6, 0.6, 0.7);
+        cr.move_to(x2, y2 + label_size);
+        let _ = cr.show_text(label);
+        cr.set_source_rgb(0.9, 0.9, 0.9);
+        cr.move_to(x2 + 160.0, y2 + label_size);
+        let _ = cr.show_text(value);
+        y2 += line_h;
+    }
+
+    // --- Click-to-fish area: below settings (only when pipeline running) ---
+    let info_bottom = y.max(y2) + pad;
+
+    if state.pipeline_running {
+        let fish_y = info_bottom;
+        let fish_h = (height - fish_y).max(60.0);
+
+        if state.agent_pressing {
+            cr.set_source_rgb(0.0, 0.55, 0.55);
+        } else {
+            cr.set_source_rgb(0.08, 0.18, 0.20);
+        }
+        cr.rectangle(0.0, fish_y, width, fish_h);
+        let _ = cr.fill();
+
+        // Border
+        cr.set_source_rgb(0.15, 0.35, 0.38);
+        cr.set_line_width(2.0);
+        cr.rectangle(4.0, fish_y + 4.0, width - 8.0, fish_h - 8.0);
+        let _ = cr.stroke();
+
+        // Centered label
+        let label = if state.agent_pressing { "FISHING" } else { "CLICK AND HOLD TO FISH" };
+        cr.select_font_face(font, cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+        cr.set_font_size(24.0);
+        let ext = match cr.text_extents(label) { Ok(e) => e, Err(_) => return };
+        let lx = (width - ext.width()) / 2.0;
+        let ly = fish_y + (fish_h + 24.0) / 2.0;
+        if state.agent_pressing {
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+        } else {
+            cr.set_source_rgb(0.35, 0.6, 0.6);
+        }
+        cr.move_to(lx, ly);
+        let _ = cr.show_text(label);
+
+        // Subtitle
+        cr.set_font_size(12.0);
+        cr.set_source_rgb(0.4, 0.5, 0.5);
+        let sub = "Hold = axis press  |  Release = axis release  |  Brain learns from you";
+        let sub_ext = match cr.text_extents(sub) { Ok(e) => e, Err(_) => return };
+        cr.move_to((width - sub_ext.width()) / 2.0, ly + 28.0);
+        let _ = cr.show_text(sub);
+    }
 }
