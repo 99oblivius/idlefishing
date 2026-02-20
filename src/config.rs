@@ -13,6 +13,8 @@ pub struct Config {
     pub brain: BrainConfig,
     pub training: TrainingConfig,
     #[serde(default)]
+    pub neural: NeuralConfig,
+    #[serde(default)]
     pub annotator: AnnotatorConfig,
 }
 
@@ -122,6 +124,39 @@ pub struct TrainingConfig {
     pub human_override_weight: f32,
 }
 
+/// Neural brain architecture/training configuration
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NeuralConfig {
+    /// EMA fast timescale (seconds)
+    pub ema_fast_tau: f32,
+    /// EMA medium timescale (seconds)
+    pub ema_medium_tau: f32,
+    /// EMA slow timescale (seconds)
+    pub ema_slow_tau: f32,
+    /// First hidden layer size
+    pub hidden1: usize,
+    /// Second hidden layer size
+    pub hidden2: usize,
+    /// Frames between SGD mini-batch steps
+    pub train_interval: u32,
+    /// Auto-save interval (seconds)
+    pub save_interval_secs: u32,
+}
+
+impl Default for NeuralConfig {
+    fn default() -> Self {
+        Self {
+            ema_fast_tau: 0.15,
+            ema_medium_tau: 0.75,
+            ema_slow_tau: 3.0,
+            hidden1: 48,
+            hidden2: 24,
+            train_interval: 16,
+            save_interval_secs: 60,
+        }
+    }
+}
+
 /// Annotator UI persistent settings
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnnotatorConfig {
@@ -213,6 +248,7 @@ impl Default for Config {
             overlay: OverlayConfig::default(),
             brain: BrainConfig::default(),
             training: TrainingConfig::default(),
+            neural: NeuralConfig::default(),
             annotator: AnnotatorConfig::default(),
         }
     }
@@ -296,7 +332,7 @@ impl Default for BrainConfig {
     fn default() -> Self {
         Self {
             active: "heuristic".to_string(),
-            model_path: "models/best.pt".to_string(),
+            model_path: "models/brain.safetensors".to_string(),
         }
     }
 }
