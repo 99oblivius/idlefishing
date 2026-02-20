@@ -38,6 +38,12 @@ pub struct DebugStrip {
     pub label: String,
     /// Per-row RGB pixel values (index 0 = top of warped image).
     pub pixels: Vec<[u8; 3]>,
+    /// Optional second column of pixels drawn side-by-side with the first.
+    /// When present, the strip is rendered as two narrow sub-columns.
+    pub secondary_pixels: Option<Vec<[u8; 3]>>,
+    /// Optional 2D pixel grid: `[row][col]` RGB. When present, rendered as
+    /// the full sampled quad instead of the averaged 1D `pixels`.
+    pub pixel_grid: Option<Vec<Vec<[u8; 3]>>>,
     /// Horizontal markers overlaid on the strip at specific rows.
     pub markers: Vec<DebugMarker>,
 }

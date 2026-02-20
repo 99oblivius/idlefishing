@@ -248,7 +248,18 @@ fn run_foreground(config: config::Config, enable_overlay: bool) -> Result<()> {
                     }
                 });
 
-                runtime::run_async(config_clone, overlay_tx, shutdown_rx).await
+                let bite_conf = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
+                    config_clone.vision.bite_confidence
+                        .unwrap_or(config_clone.vision.detection_confidence).to_bits(),
+                ));
+                let bar_conf = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
+                    config_clone.vision.bar_confidence
+                        .unwrap_or(config_clone.vision.detection_confidence).to_bits(),
+                ));
+                // No profiler capture in headless daemon mode
+                let profiler_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let profiler_tx = std::sync::Arc::new(std::sync::Mutex::new(None));
+                runtime::run_async(config_clone, overlay_tx, shutdown_rx, bite_conf, bar_conf, profiler_flag, profiler_tx).await
             })
         })
         .context("Failed to spawn Tokio thread")?;

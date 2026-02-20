@@ -372,10 +372,27 @@ const STRIP_MAX_HEIGHT: f64 = 300.0;
 fn draw_debug_strips(cr: &Context, base_x: f64, base_y: f64, strips: &[DebugStrip]) {
     let mut x = base_x;
 
+    const DUAL_COL_WIDTH: f64 = 5.0;
+
     for strip in strips {
         if strip.pixels.is_empty() {
             continue;
         }
+
+        let has_grid = strip.pixel_grid.as_ref().is_some_and(|g| !g.is_empty());
+        let has_secondary = strip.secondary_pixels.as_ref().is_some_and(|s| !s.is_empty());
+
+        // Determine grid column count (for pixel width calculation).
+        let grid_cols = if has_grid {
+            strip.pixel_grid.as_ref().unwrap()[0].len() as f64
+        } else {
+            0.0
+        };
+
+        // Total width: grid columns (1px each) + optional secondary column.
+        let secondary_w = if has_secondary { DUAL_COL_WIDTH } else { 0.0 };
+        let primary_w = if has_grid { grid_cols } else if has_secondary { DUAL_COL_WIDTH } else { STRIP_PX_WIDTH };
+        let total_w = primary_w + secondary_w;
 
         let n_rows = strip.pixels.len() as f64;
         let strip_h = STRIP_MAX_HEIGHT.min(n_rows);
@@ -384,23 +401,56 @@ fn draw_debug_strips(cr: &Context, base_x: f64, base_y: f64, strips: &[DebugStri
 
         // Background
         cr.set_source_rgba(0.0, 0.0, 0.0, 0.6);
-        cr.rectangle(x - 1.0, top_y - LABEL_FONT_SIZE - 4.0, STRIP_PX_WIDTH + 2.0, strip_h + LABEL_FONT_SIZE + 6.0);
+        cr.rectangle(x - 1.0, top_y - LABEL_FONT_SIZE - 4.0, total_w + 2.0, strip_h + LABEL_FONT_SIZE + 6.0);
         let _ = cr.fill();
 
         // Label above strip
         draw_text(cr, x, top_y - LABEL_FONT_SIZE - 2.0, &strip.label, LABEL_FONT_SIZE);
 
-        // Draw pixel rows
-        for (i, rgb) in strip.pixels.iter().enumerate() {
-            let ry = top_y + i as f64 * row_h;
-            cr.set_source_rgba(
-                rgb[0] as f64 / 255.0,
-                rgb[1] as f64 / 255.0,
-                rgb[2] as f64 / 255.0,
-                1.0,
-            );
-            cr.rectangle(x, ry, STRIP_PX_WIDTH, row_h.max(1.0));
-            let _ = cr.fill();
+        // Draw pixel data: 2D grid if available, else solid-color 1D rows.
+        if let Some(ref grid) = strip.pixel_grid {
+            let col_w = if grid_cols > 0.0 { primary_w / grid_cols } else { 1.0 };
+            for (i, row) in grid.iter().enumerate() {
+                let ry = top_y + i as f64 * row_h;
+                for (j, rgb) in row.iter().enumerate() {
+                    cr.set_source_rgba(
+                        rgb[0] as f64 / 255.0,
+                        rgb[1] as f64 / 255.0,
+                        rgb[2] as f64 / 255.0,
+                        1.0,
+                    );
+                    cr.rectangle(x + j as f64 * col_w, ry, col_w.max(0.5), row_h.max(0.5));
+                    let _ = cr.fill();
+                }
+            }
+        } else {
+            for (i, rgb) in strip.pixels.iter().enumerate() {
+                let ry = top_y + i as f64 * row_h;
+                cr.set_source_rgba(
+                    rgb[0] as f64 / 255.0,
+                    rgb[1] as f64 / 255.0,
+                    rgb[2] as f64 / 255.0,
+                    1.0,
+                );
+                cr.rectangle(x, ry, primary_w, row_h.max(1.0));
+                let _ = cr.fill();
+            }
+        }
+
+        // Draw secondary pixel rows (right sub-column, e.g. green mask)
+        if let Some(ref secondary) = strip.secondary_pixels {
+            let sx = x + primary_w;
+            for (i, rgb) in secondary.iter().enumerate() {
+                let ry = top_y + i as f64 * row_h;
+                cr.set_source_rgba(
+                    rgb[0] as f64 / 255.0,
+                    rgb[1] as f64 / 255.0,
+                    rgb[2] as f64 / 255.0,
+                    1.0,
+                );
+                cr.rectangle(sx, ry, DUAL_COL_WIDTH, row_h.max(1.0));
+                let _ = cr.fill();
+            }
         }
 
         // Draw marker lines
@@ -410,7 +460,7 @@ fn draw_debug_strips(cr: &Context, base_x: f64, base_y: f64, strips: &[DebugStri
             cr.set_source_rgba(r, g, b, a);
             cr.set_line_width(1.5);
             cr.move_to(x, my);
-            cr.line_to(x + STRIP_PX_WIDTH, my);
+            cr.line_to(x + total_w, my);
             let _ = cr.stroke();
 
             // Small label to the right
@@ -418,7 +468,7 @@ fn draw_debug_strips(cr: &Context, base_x: f64, base_y: f64, strips: &[DebugStri
                 cr.set_source_rgba(r, g, b, a);
                 cr.select_font_face(TEXT_FONT, cairo::FontSlant::Normal, cairo::FontWeight::Normal);
                 cr.set_font_size(8.0);
-                cr.move_to(x + STRIP_PX_WIDTH + 2.0, my + 3.0);
+                cr.move_to(x + total_w + 2.0, my + 3.0);
                 let _ = cr.show_text(label);
             }
         }
@@ -426,9 +476,9 @@ fn draw_debug_strips(cr: &Context, base_x: f64, base_y: f64, strips: &[DebugStri
         // Border
         cr.set_source_rgba(0.5, 0.5, 0.5, 0.5);
         cr.set_line_width(1.0);
-        cr.rectangle(x, top_y, STRIP_PX_WIDTH, strip_h);
+        cr.rectangle(x, top_y, total_w, strip_h);
         let _ = cr.stroke();
 
-        x += STRIP_PX_WIDTH + STRIP_GAP + 30.0; // extra space for marker labels
+        x += total_w + STRIP_GAP + 30.0; // extra space for marker labels
     }
 }

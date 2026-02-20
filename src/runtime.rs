@@ -5,6 +5,7 @@
 
 use std::io::{BufRead, Write as IoWrite};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,11 +21,27 @@ use crate::vision::{VisionPipeline, VisionResult};
 // Public API
 // ---------------------------------------------------------------------------
 
+/// A captured profile frame for the profiler labeling pipeline.
+pub struct ProfilerCaptureFrame {
+    /// 20×256 RGB profile image.
+    pub image: image::RgbImage,
+    /// Classical detection: player bar top (0=bottom, 1=top), if available.
+    pub detected_bar_top: Option<f32>,
+    /// Classical detection: player bar bottom (0=bottom, 1=top), if available.
+    pub detected_bar_bottom: Option<f32>,
+    /// Classical detection: fish dot position (0=bottom, 1=top), if available.
+    pub detected_fish: Option<f32>,
+}
+
 /// Main async entry point. Runs on the Tokio runtime thread.
 pub async fn run_async(
     config: Config,
     overlay_tx: async_channel::Sender<OverlayState>,
     mut shutdown_rx: watch::Receiver<bool>,
+    bite_confidence: Arc<AtomicU32>,
+    bar_confidence: Arc<AtomicU32>,
+    profiler_capture_flag: Arc<std::sync::atomic::AtomicBool>,
+    profiler_capture_tx: Arc<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<ProfilerCaptureFrame>>>>,
 ) -> Result<()> {
     // Start capture (async -- portal negotiation for PipeWire)
     let mut source = crate::capture::create_capture(&config.capture).await?;
@@ -44,10 +61,12 @@ pub async fn run_async(
         std::sync::mpsc::sync_channel::<(Arc<RgbImage>, Duration)>(1);
     let (vis_res_tx, vis_res_rx) = std::sync::mpsc::sync_channel::<VisionResult>(1);
     let vision_config = config.vision.clone();
+    let bite_conf2 = Arc::clone(&bite_confidence);
+    let bar_conf2 = Arc::clone(&bar_confidence);
     std::thread::Builder::new()
         .name("vision-worker".into())
         .spawn(move || {
-            vision_worker(vision_config, vis_req_rx, vis_res_tx);
+            vision_worker(vision_config, vis_req_rx, vis_res_tx, bite_conf2, bar_conf2);
         })
         .context("Failed to spawn vision worker thread")?;
 
@@ -59,6 +78,8 @@ pub async fn run_async(
         vis_res_rx,
         overlay_tx,
         &mut shutdown_rx,
+        profiler_capture_flag,
+        profiler_capture_tx,
     )
     .await
 }
@@ -110,9 +131,23 @@ fn vision_worker(
     config: crate::config::VisionConfig,
     rx: std::sync::mpsc::Receiver<(Arc<RgbImage>, Duration)>,
     tx: std::sync::mpsc::SyncSender<VisionResult>,
+    bite_confidence: Arc<AtomicU32>,
+    bar_confidence: Arc<AtomicU32>,
 ) {
-    let mut pipeline = VisionPipeline::new(config);
+    let mut pipeline = VisionPipeline::new(config.clone());
+    let mut last_bite_bits = bite_confidence.load(Ordering::Relaxed);
+    let mut last_bar_bits = bar_confidence.load(Ordering::Relaxed);
     while let Ok((frame, timestamp)) = rx.recv() {
+        let bite_bits = bite_confidence.load(Ordering::Relaxed);
+        if bite_bits != last_bite_bits {
+            pipeline.set_bite_confidence(f32::from_bits(bite_bits));
+            last_bite_bits = bite_bits;
+        }
+        let bar_bits = bar_confidence.load(Ordering::Relaxed);
+        if bar_bits != last_bar_bits {
+            pipeline.set_bar_confidence(f32::from_bits(bar_bits));
+            last_bar_bits = bar_bits;
+        }
         let result = pipeline.process_frame(&frame, timestamp);
         if tx.send(result).is_err() {
             break;
@@ -132,6 +167,8 @@ async fn game_loop(
     vis_res_rx: std::sync::mpsc::Receiver<VisionResult>,
     overlay_tx: async_channel::Sender<OverlayState>,
     shutdown_rx: &mut watch::Receiver<bool>,
+    profiler_capture_flag: Arc<std::sync::atomic::AtomicBool>,
+    profiler_capture_tx: Arc<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<ProfilerCaptureFrame>>>>,
 ) -> Result<()> {
     let start_time = Instant::now();
 
@@ -152,6 +189,12 @@ async fn game_loop(
     // This decouples the display/overlay rate from the inference rate:
     // frames render at PipeWire speed, vision updates whenever CUDA finishes.
     let mut last_vision: Option<VisionResult> = None;
+
+    // The frame that was last successfully submitted to the vision worker.
+    // When a vision result arrives, this is the frame it was computed from.
+    // Used for profiler capture so corners and pixels are in sync.
+    let mut vision_frame: Option<Arc<RgbImage>> = None;
+    let mut pending_vision_frame: Option<Arc<RgbImage>> = None;
 
     // Mark initial values as seen so that changed() only fires on actual updates.
     // Without this, changed() returns immediately every iteration (causing 1000+ fps).
@@ -186,7 +229,10 @@ async fn game_loop(
         // 2. Submit frame to vision worker (non-blocking).
         //    If the worker is still busy, the frame is dropped (try_send Full).
         match vis_req_tx.try_send((frame.clone(), timestamp)) {
-            Ok(()) => {}
+            Ok(()) => {
+                // Track which frame the worker is processing
+                pending_vision_frame = Some(frame.clone());
+            }
             Err(std::sync::mpsc::TrySendError::Full(_)) => {} // worker busy, skip
             Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
                 tracing::error!("Vision request channel closed");
@@ -200,6 +246,8 @@ async fn game_loop(
             match vis_res_rx.try_recv() {
                 Ok(result) => {
                     last_vision = Some(result);
+                    // This result was computed from the pending frame
+                    vision_frame = pending_vision_frame.take();
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -258,6 +306,51 @@ async fn game_loop(
                 vision_ms = format!("{:.1}", vision_result.processing_time.as_secs_f64() * 1000.0),
                 "Status"
             );
+        }
+
+        // 5b. Profiler capture: sample bar profile images when flag is set
+        // Uses vision_frame (the frame that produced the detection) so corners
+        // and pixels are guaranteed in sync — no lag mismatch.
+        if profiler_capture_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            if let (Some(ref pair), Some(ref vframe)) = (&vision_result.bar_pair, &vision_frame) {
+                // Throttle to ~6 FPS (every ~166ms)
+                static LAST_PROFILER_CAPTURE: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let now_ms = timestamp.as_millis() as u64;
+                let last_ms = LAST_PROFILER_CAPTURE.load(std::sync::atomic::Ordering::Relaxed);
+                if now_ms.saturating_sub(last_ms) >= 166 {
+                    LAST_PROFILER_CAPTURE.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+
+                    // Sample 20×256 RGB profile from the matched frame
+                    let corners = &pair.skill_bar.corners;
+                    let corners_arr = [corners[0], corners[1], corners[2], corners[3]];
+                    let profile_img = crate::vision::perspective::sample_bar_profile_rgb(
+                        vframe, &corners_arr, 20, 256,
+                    );
+
+                    // Include classical scalar detections as initial labels
+                    let (det_bar_top, det_bar_bottom, det_fish) =
+                        if let Some(ref sc) = vision_result.skill_check {
+                            (Some(sc.bar_top), Some(sc.bar_bottom), Some(sc.dot_position))
+                        } else {
+                            (None, None, None)
+                        };
+
+                    let capture_frame = ProfilerCaptureFrame {
+                        image: profile_img,
+                        detected_bar_top: det_bar_top,
+                        detected_bar_bottom: det_bar_bottom,
+                        detected_fish: det_fish,
+                    };
+
+                    // Send through channel (non-blocking, drop if full)
+                    if let Ok(guard) = profiler_capture_tx.lock() {
+                        if let Some(ref tx) = *guard {
+                            let _ = tx.try_send(capture_frame);
+                        }
+                    }
+                }
+            }
         }
 
         // 6. Build detection-focused status
@@ -555,16 +648,6 @@ fn build_overlay_state(
         if !sc_state.debug_skill_strip.is_empty() {
             let mut markers = vec![
                 DebugMarker {
-                    row: sc_state.debug_skill_gauge_top,
-                    color: (0.0, 1.0, 1.0, 0.9),
-                    label: Some("gt".into()),
-                },
-                DebugMarker {
-                    row: sc_state.debug_skill_gauge_bottom,
-                    color: (0.0, 1.0, 1.0, 0.9),
-                    label: Some("gb".into()),
-                },
-                DebugMarker {
                     row: sc_state.debug_skill_bar_top_row,
                     color: (1.0, 1.0, 1.0, 0.9),
                     label: Some("bt".into()),
@@ -582,14 +665,22 @@ fn build_overlay_state(
             ];
             markers.sort_by_key(|m| m.row);
 
+            let skill_grid = if sc_state.debug_skill_grid.is_empty() {
+                None
+            } else {
+                Some(sc_state.debug_skill_grid.clone())
+            };
+
             strips.push(DebugStrip {
                 label: "skill".into(),
                 pixels: sc_state.debug_skill_strip.clone(),
+                secondary_pixels: None,
+                pixel_grid: skill_grid,
                 markers,
             });
         }
 
-        // Progress bar strip
+        // Progress bar strip with green classification mask side-by-side
         if !sc_state.debug_progress_strip.is_empty() {
             let mut markers = vec![
                 DebugMarker {
@@ -610,9 +701,17 @@ fn build_overlay_state(
             ];
             markers.sort_by_key(|m| m.row);
 
+            let secondary = if sc_state.debug_progress_green_mask.is_empty() {
+                None
+            } else {
+                Some(sc_state.debug_progress_green_mask.clone())
+            };
+
             strips.push(DebugStrip {
                 label: "prog".into(),
                 pixels: sc_state.debug_progress_strip.clone(),
+                secondary_pixels: secondary,
+                pixel_grid: None,
                 markers,
             });
         }
