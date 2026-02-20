@@ -8,8 +8,10 @@ training_data/labels/
 training_data/labels_raw/
 training_data/refinement_verify/
 training_data/*.cache
+bar_analysis/
 debug_out/
 *.pt
+*.safetensors
 
 # Python
 __pycache__/
