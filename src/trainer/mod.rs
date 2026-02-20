@@ -6,3 +6,4 @@ pub mod recorder;
 pub mod dataset;
 pub mod training_thread;
 pub mod train;
+pub mod bar_cnn;
