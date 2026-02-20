@@ -96,6 +96,16 @@ pub struct OverlayState {
     pub shapes: Vec<DetectedShape>,
     /// Debug pixel strip columns for visualizing internal element detection.
     pub debug_strips: Vec<DebugStrip>,
+
+    // -- brain automation --
+    /// Controller phase string (e.g. "SKILL_CHECK"). Empty = no automation.
+    pub controller_phase: String,
+    /// Active brain name (e.g. "neural"). Empty = no brain.
+    pub brain_name: String,
+    /// Brain's current action (e.g. "Press"). Empty = no action.
+    pub brain_action: String,
+    /// Debug info from the brain (inputs, reward, weights).
+    pub brain_debug: Option<crate::brain::BrainDebugInfo>,
 }
 
 impl Default for OverlayState {
@@ -123,6 +133,10 @@ impl Default for OverlayState {
             cuda_active: false,
             shapes: Vec::new(),
             debug_strips: Vec::new(),
+            controller_phase: String::new(),
+            brain_name: String::new(),
+            brain_action: String::new(),
+            brain_debug: None,
         }
     }
 }

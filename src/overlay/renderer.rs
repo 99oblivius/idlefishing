@@ -59,10 +59,27 @@ pub fn render(cr: &Context, width: f64, height: f64, state: &OverlayState) {
 
     // Compact status in bottom-left corner
     let backend_tag = if state.cuda_active { "CUDA+cuDNN" } else { "CPU" };
-    let status = format!(
-        "{} | {:.1}ms YOLO ({}) | {:.0}fps",
-        state.phase, state.inference_ms, backend_tag, state.fps
-    );
+    let status = if !state.controller_phase.is_empty() {
+        // Automation active: show controller phase + brain action
+        let brain_part = if !state.brain_name.is_empty() {
+            if !state.brain_action.is_empty() {
+                format!(" [{}] {}", state.brain_name, state.brain_action)
+            } else {
+                format!(" [{}]", state.brain_name)
+            }
+        } else {
+            String::new()
+        };
+        format!(
+            "{}{} | {:.1}ms YOLO ({}) | {:.0}fps",
+            state.controller_phase, brain_part, state.inference_ms, backend_tag, state.fps
+        )
+    } else {
+        format!(
+            "{} | {:.1}ms YOLO ({}) | {:.0}fps",
+            state.phase, state.inference_ms, backend_tag, state.fps
+        )
+    };
     draw_text_with_bg(cr, 8.0, height - 24.0, &status, INFO_FONT_SIZE);
 
     // Progress gauge in bottom-left, above status
@@ -71,10 +88,20 @@ pub fn render(cr: &Context, width: f64, height: f64, state: &OverlayState) {
     }
 
     // Debug column strips to the right of status bar
+    let mut strips_right_edge = 140.0;
     if !state.debug_strips.is_empty() {
         let strip_x = 140.0; // right of the status/gauge area
         let strip_y = height - 24.0; // bottom-aligned with status
         draw_debug_strips(cr, strip_x, strip_y, &state.debug_strips);
+        // Estimate right edge: each strip ~50px wide + gap
+        strips_right_edge = strip_x + state.debug_strips.len() as f64 * 70.0;
+    }
+
+    // Brain debug: stats text + network activation diagram
+    if let Some(ref debug) = state.brain_debug {
+        draw_brain_stats(cr, 8.0, height - 90.0, debug, state);
+        // Position diagram above the brain stats lines (~height - 112)
+        draw_network_diagram(cr, strips_right_edge + 10.0, height - 114.0, debug);
     }
 }
 
@@ -480,5 +507,117 @@ fn draw_debug_strips(cr: &Context, base_x: f64, base_y: f64, strips: &[DebugStri
         let _ = cr.stroke();
 
         x += total_w + STRIP_GAP + 30.0; // extra space for marker labels
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Brain debug rendering
+// ---------------------------------------------------------------------------
+
+/// Draw brain stats as a compact text panel.
+fn draw_brain_stats(
+    cr: &Context,
+    x: f64,
+    y: f64,
+    debug: &crate::brain::BrainDebugInfo,
+    state: &OverlayState,
+) {
+    let shadow_tag = if debug.shadow { " SHADOW" } else { "" };
+    let lines = [
+        format!(
+            "P={:.2} R={:+.2}{} | loss={:.4} step={}",
+            debug.prob, debug.reward, shadow_tag, debug.last_loss, debug.training_steps,
+        ),
+        format!(
+            "bar={:.3} vel={:.2} | fish={:.3} vel={:.2} | prog={:.0}%",
+            state.bar_y, state.dot_vy, state.dot_y, state.dot_vy, state.progress * 100.0,
+        ),
+    ];
+
+    let line_h = INFO_FONT_SIZE + 3.0;
+    for (i, line) in lines.iter().enumerate() {
+        draw_text_with_bg(cr, x, y - (lines.len() - 1 - i) as f64 * line_h, line, INFO_FONT_SIZE);
+    }
+}
+
+/// Map an activation value to RGB: positive → red, negative → blue-green, zero → black.
+fn activation_to_rgb(val: f32, max_abs: f32) -> (f64, f64, f64) {
+    if max_abs < 1e-8 {
+        return (0.0, 0.0, 0.0);
+    }
+    let t = (val / max_abs).clamp(-1.0, 1.0) as f64;
+    if t >= 0.0 {
+        (t, 0.0, 0.0) // black → red
+    } else {
+        let s = -t;
+        (0.0, s * 0.7, s) // black → blue-green
+    }
+}
+
+/// Draw the neural network as layers of colored nodes (input at bottom, output at top).
+/// Each node's color represents its activation value.
+fn draw_network_diagram(
+    cr: &Context,
+    base_x: f64,
+    base_y: f64, // bottom edge of diagram, grows upward
+    debug: &crate::brain::BrainDebugInfo,
+) {
+    if debug.activations.is_empty() {
+        return;
+    }
+
+    let node_r = 2.5;
+    let node_spacing = 5.5; // center-to-center horizontal
+    let layer_spacing = 16.0; // vertical between layer centers
+
+    let n_layers = debug.activations.len();
+    let max_nodes = debug.activations.iter().map(|l| l.values.len()).max().unwrap_or(1);
+    let diagram_w = max_nodes as f64 * node_spacing;
+    let diagram_h = (n_layers.saturating_sub(1)) as f64 * layer_spacing + node_r * 2.0;
+
+    let top_y = base_y - diagram_h;
+
+    // Background
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.6);
+    cr.rectangle(
+        base_x - 4.0,
+        top_y - LABEL_FONT_SIZE - 6.0,
+        diagram_w + 60.0,
+        diagram_h + LABEL_FONT_SIZE + 10.0,
+    );
+    let _ = cr.fill();
+
+    // Title
+    draw_text(cr, base_x, top_y - LABEL_FONT_SIZE - 2.0, "network", LABEL_FONT_SIZE);
+
+    // Draw layers: index 0 = input = bottom, last = output = top
+    for (li, layer) in debug.activations.iter().enumerate() {
+        let y = base_y - node_r - li as f64 * layer_spacing;
+        let layer_w = layer.values.len() as f64 * node_spacing;
+        let x_offset = base_x + (diagram_w - layer_w) / 2.0;
+
+        let max_abs = layer.values.iter().map(|v| v.abs()).fold(1e-6_f32, f32::max);
+
+        for (ni, &val) in layer.values.iter().enumerate() {
+            let cx = x_offset + ni as f64 * node_spacing + node_spacing / 2.0;
+            let (r, g, b) = activation_to_rgb(val, max_abs);
+
+            cr.set_source_rgba(r, g, b, 1.0);
+            cr.arc(cx, y, node_r, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill();
+
+            // Subtle border
+            cr.set_source_rgba(0.3, 0.3, 0.3, 0.4);
+            cr.set_line_width(0.5);
+            cr.arc(cx, y, node_r, 0.0, std::f64::consts::TAU);
+            let _ = cr.stroke();
+        }
+
+        // Layer label to the right
+        cr.set_source_rgba(0.7, 0.7, 0.7, 0.8);
+        cr.select_font_face(TEXT_FONT, cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+        cr.set_font_size(8.0);
+        cr.move_to(base_x + diagram_w + 4.0, y + 3.0);
+        let _ = cr.show_text(&layer.label);
     }
 }
