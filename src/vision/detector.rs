@@ -61,6 +61,10 @@ pub struct YoloDetector {
     session: ort::session::Session,
     input_size: u32,
     confidence_threshold: f32,
+    /// Per-class confidence override for bite detections.
+    bite_confidence: f32,
+    /// Per-class confidence override for bar (skill + progress) detections.
+    bar_confidence: f32,
     /// Whether CUDA execution provider was loaded successfully.
     pub cuda_active: bool,
     /// Duration of the last inference call in milliseconds.
@@ -73,7 +77,7 @@ impl YoloDetector {
     /// Returns Ok(None) if file doesn't exist (graceful fallback),
     /// Ok(Some(detector)) if loaded successfully,
     /// Err on actual failures
-    pub fn load(path: &str, input_size: u32, confidence: f32) -> Result<Option<Self>> {
+    pub fn load(path: &str, input_size: u32, confidence: f32, bite_confidence: Option<f32>, bar_confidence: Option<f32>) -> Result<Option<Self>> {
         if !std::path::Path::new(path).exists() {
             return Ok(None);
         }
@@ -144,9 +148,19 @@ impl YoloDetector {
             session,
             input_size: model_input_size,
             confidence_threshold: confidence,
+            bite_confidence: bite_confidence.unwrap_or(confidence),
+            bar_confidence: bar_confidence.unwrap_or(confidence),
             cuda_active,
             last_inference_ms: 0.0,
         }))
+    }
+
+    pub fn set_bite_confidence(&mut self, threshold: f32) {
+        self.bite_confidence = threshold;
+    }
+
+    pub fn set_bar_confidence(&mut self, threshold: f32) {
+        self.bar_confidence = threshold;
     }
 
     /// Run full detection pipeline on a frame
@@ -284,8 +298,13 @@ impl YoloDetector {
                 }
             }
 
-            // Apply confidence threshold
-            if max_score < self.confidence_threshold {
+            // Apply per-class confidence threshold
+            let class_threshold = match max_class {
+                0 => self.bite_confidence,     // Bite
+                1 | 2 => self.bar_confidence,  // SkillBar, ProgressBar
+                _ => self.confidence_threshold,
+            };
+            if max_score < class_threshold {
                 continue;
             }
 

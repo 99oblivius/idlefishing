@@ -762,22 +762,8 @@ pub fn find_bars_by_color(
 /// Detected elements within the de-skewed (canonical) skill-check bar images.
 #[derive(Debug, Clone)]
 pub struct SkillCheckElements {
-    /// Player bar top edge, 0.0 = bottom of gauge, 1.0 = top.
-    /// Clamped to [0, 1] — bar can physically extend beyond gauge bounds.
-    pub player_bar_top: f32,
-    /// Player bar center, 0.0 = bottom of gauge, 1.0 = top.
-    pub player_bar_center: f32,
-    /// Player bar bottom edge, 0.0 = bottom of gauge, 1.0 = top.
-    pub player_bar_bottom: f32,
-    /// Fish dot vertical position, 0.0 = bottom of gauge, 1.0 = top.
-    pub fish_dot_position: f32,
-    /// RGB color of the fish dot.
-    pub fish_dot_color: [u8; 3],
     /// Progress gauge fill level, 0.0 = empty, 1.0 = full.
     pub progress_fill: f32,
-    /// Skill gauge bounds in canonical rows (for diagnostics).
-    pub skill_gauge_top_row: u32,
-    pub skill_gauge_bottom_row: u32,
     /// Progress gauge bounds in canonical rows (for diagnostics).
     pub progress_gauge_top_row: u32,
     pub progress_gauge_bottom_row: u32,
@@ -793,9 +779,10 @@ pub struct SkillCheckElements {
     pub skill_dot_row: u32,
     /// Progress fill boundary row (where green starts, scanning from bottom).
     pub progress_fill_row: u32,
-    /// Whether the HSV analysis succeeded (gauge bounds found, positions valid).
-    /// When false, debug strips are still populated but position values are zero.
-    pub analysis_ok: bool,
+    /// Binary green classification mask: white = classified as green, black = not.
+    pub debug_progress_green_mask: Vec<[u8; 3]>,
+    /// Raw 2D sampled grid for skill bar: `[row][col]` RGB pixels.
+    pub debug_skill_grid: Vec<Vec<[u8; 3]>>,
 }
 
 /// Detect the player bar, fish dot, and progress fill from de-skewed
@@ -819,35 +806,42 @@ pub fn detect_internal_elements_rgb(
     let bar_w = bar_image.width();
 
     // Average across full canonical width for noise reduction.
-    let mut bar_profile = if bar_h >= 8 && bar_w >= 2 {
+    let bar_profile = if bar_h >= 8 && bar_w >= 2 {
         column_strip_hsv(bar_image, bar_w)
     } else {
         Vec::new()
     };
-    let mut prog_profile = if progress_image.height() >= 2 && progress_image.width() >= 2 {
+    let prog_profile = if progress_image.height() >= 2 && progress_image.width() >= 2 {
         column_strip_hsv(progress_image, progress_image.width())
     } else {
         Vec::new()
     };
 
+    detect_internal_elements_from_profiles(bar_profile, prog_profile)
+}
+
+/// Detect the player bar, fish dot, and progress fill from pre-computed
+/// HSV row profiles of the skill-check bar and progress gauge.
+///
+/// This is the shared analysis core used by both the homography-warped
+/// pipeline and the long-edge anchored profile sampler.
+pub fn detect_internal_elements_from_profiles(
+    skill_profile: Vec<HsvRow>,
+    mut progress_profile: Vec<HsvRow>,
+) -> SkillCheckElements {
     // Capture debug RGB strips before normalization (original colors).
-    let debug_skill_strip: Vec<[u8; 3]> = bar_profile.iter()
+    let debug_skill_strip: Vec<[u8; 3]> = skill_profile.iter()
         .map(|px| [px.r, px.g, px.b])
         .collect();
-    let debug_progress_strip: Vec<[u8; 3]> = prog_profile.iter()
+    let debug_progress_strip: Vec<[u8; 3]> = progress_profile.iter()
         .map(|px| [px.r, px.g, px.b])
         .collect();
 
+    let progress_h = progress_profile.len() as u32;
+
     // Default result with debug strips always populated.
     let mut result = SkillCheckElements {
-        player_bar_top: 0.0,
-        player_bar_center: 0.0,
-        player_bar_bottom: 0.0,
-        fish_dot_position: 0.0,
-        fish_dot_color: [0; 3],
         progress_fill: 0.0,
-        skill_gauge_top_row: 0,
-        skill_gauge_bottom_row: 0,
         progress_gauge_top_row: 0,
         progress_gauge_bottom_row: 0,
         debug_skill_strip,
@@ -856,21 +850,34 @@ pub fn detect_internal_elements_rgb(
         skill_bar_bottom_row: 0,
         skill_dot_row: 0,
         progress_fill_row: 0,
-        analysis_ok: false,
+        debug_progress_green_mask: Vec::new(),
+        debug_skill_grid: Vec::new(),
     };
 
     // Normalize V to peak brightness within non-border pixels.
-    normalize_profile_brightness(&mut bar_profile);
-    normalize_profile_brightness(&mut prog_profile);
+    normalize_profile_brightness(&mut progress_profile);
 
-    // --- Progress bar analysis (always runs, no gates) ---
-    if !prog_profile.is_empty() {
-        let progress_result = analyze_progress_bar(&prog_profile, progress_image.height());
+    // Build binary green classification mask (after normalization, matching analysis).
+    result.debug_progress_green_mask = progress_profile.iter()
+        .map(|px| {
+            if classify_progress_pixel(px) == ProgressPixel::Green {
+                [255, 255, 255]
+            } else {
+                [0, 0, 0]
+            }
+        })
+        .collect();
+
+    // --- Progress bar analysis (classical, always runs) ---
+    // NOTE: This classical HSV green-fill detection works perfectly and should
+    // remain as-is. Do NOT replace with CNN inference.
+    if !progress_profile.is_empty() {
+        let progress_result = analyze_progress_bar(&progress_profile, progress_h);
         let pg_top = progress_result.gauge_top as f32;
         let pg_bot = progress_result.gauge_bottom as f32;
         let pg_h = pg_bot - pg_top;
         result.progress_fill = if pg_h > 1.0 {
-            progress_result.filled_rows as f32 / pg_h
+            (progress_result.filled_rows as f32 / pg_h) + 0.05
         } else {
             0.0
         }
@@ -878,33 +885,6 @@ pub fn detect_internal_elements_rgb(
         result.progress_gauge_top_row = progress_result.gauge_top;
         result.progress_gauge_bottom_row = progress_result.gauge_bottom;
         result.progress_fill_row = progress_result.fill_boundary_row;
-    }
-
-    // --- Skill bar analysis ---
-    if bar_profile.len() >= 8 {
-        if let Some(skill_result) = analyze_skill_bar(&bar_profile, bar_h) {
-            let sg_top = skill_result.gauge_top as f32;
-            let sg_bot = skill_result.gauge_bottom as f32;
-            let gauge_h = sg_bot - sg_top;
-            if gauge_h >= 2.0 {
-                let row_to_norm = |row: f32| -> f32 { 1.0 - (row - sg_top) / gauge_h };
-                let bar_top = row_to_norm(skill_result.bar_top_row as f32).clamp(0.0, 1.0);
-                let bar_bottom = row_to_norm(skill_result.bar_bottom_row as f32).clamp(0.0, 1.0);
-
-                result.player_bar_top = bar_top;
-                result.player_bar_center = (bar_top + bar_bottom) / 2.0;
-                result.player_bar_bottom = bar_bottom;
-                result.fish_dot_position =
-                    row_to_norm(skill_result.dot_row as f32).clamp(0.0, 1.0);
-                result.fish_dot_color = skill_result.dot_color;
-                result.skill_gauge_top_row = skill_result.gauge_top;
-                result.skill_gauge_bottom_row = skill_result.gauge_bottom;
-                result.skill_bar_top_row = skill_result.bar_top_row;
-                result.skill_bar_bottom_row = skill_result.bar_bottom_row;
-                result.skill_dot_row = skill_result.dot_row;
-                result.analysis_ok = true;
-            }
-        }
     }
 
     result
@@ -916,13 +896,13 @@ pub fn detect_internal_elements_rgb(
 
 /// Per-row HSV + original RGB from averaging a central column strip.
 #[derive(Clone, Copy)]
-struct HsvRow {
-    h: f32,  // 0..360
-    s: f32,  // 0..1
-    v: f32,  // 0..1
-    r: u8,
-    g: u8,
-    b: u8,
+pub(crate) struct HsvRow {
+    pub(crate) h: f32,  // 0..360
+    pub(crate) s: f32,  // 0..1
+    pub(crate) v: f32,  // 0..1
+    pub(crate) r: u8,
+    pub(crate) g: u8,
+    pub(crate) b: u8,
 }
 
 /// Average the central `strip_width` columns of an RGB image to produce
@@ -982,7 +962,7 @@ fn normalize_profile_brightness(profile: &mut [HsvRow]) {
 }
 
 /// Convert RGB [0,255] to HSV where H [0,360), S [0,1], V [0,1].
-fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+pub(crate) fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
     let rf = r as f32 / 255.0;
     let gf = g as f32 / 255.0;
     let bf = b as f32 / 255.0;
@@ -1008,16 +988,6 @@ fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
     (h, s, v)
 }
 
-/// Result of skill bar column analysis.
-struct SkillBarResult {
-    gauge_top: u32,
-    gauge_bottom: u32,
-    bar_top_row: u32,
-    bar_bottom_row: u32,
-    dot_row: u32,
-    dot_color: [u8; 3],
-}
-
 /// Result of progress bar column analysis.
 struct ProgressBarResult {
     gauge_top: u32,
@@ -1025,109 +995,6 @@ struct ProgressBarResult {
     filled_rows: u32,
     /// Row where green fill begins (scanning from bottom up).
     fill_boundary_row: u32,
-}
-
-/// Classify a pixel row as a color category for the skill bar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SkillPixel {
-    Border,     // black warp border (V < threshold)
-    Blue,       // gauge background
-    White,      // player bar
-    Other,      // fish dot or unclassified
-}
-
-fn classify_skill_pixel(px: &HsvRow) -> SkillPixel {
-    // Warp border: very dark
-    if px.v < 0.08 {
-        return SkillPixel::Border;
-    }
-    // White: low saturation, high value
-    if px.s < 0.20 && px.v > 0.65 {
-        return SkillPixel::White;
-    }
-    // Blue: hue in blue range, moderate+ saturation
-    if px.h >= 180.0 && px.h <= 270.0 && px.s > 0.25 {
-        return SkillPixel::Blue;
-    }
-    SkillPixel::Other
-}
-
-/// Analyze the skill bar column profile to find gauge bounds, player bar,
-/// and fish dot.
-fn analyze_skill_bar(profile: &[HsvRow], _height: u32) -> Option<SkillBarResult> {
-    if profile.len() < 8 {
-        return None;
-    }
-
-    let classes: Vec<SkillPixel> = profile.iter().map(classify_skill_pixel).collect();
-
-    // Find gauge bounds: first and last Blue row.
-    // The gauge is the blue region; anything outside is warp border.
-    let gauge_top = classes.iter().position(|c| *c == SkillPixel::Blue)?;
-    let gauge_bottom = classes.len() - 1 - classes.iter().rev().position(|c| *c == SkillPixel::Blue)?;
-
-    if gauge_bottom <= gauge_top + 2 {
-        return None;
-    }
-
-    // Find player bar: contiguous White region within gauge bounds.
-    // If bar extends beyond gauge, it will appear as White outside gauge — that's fine,
-    // we still report it (and the caller clamps to [0,1]).
-    let mut bar_top = None;
-    let mut bar_bottom = None;
-    for i in 0..classes.len() {
-        if classes[i] == SkillPixel::White {
-            if bar_top.is_none() {
-                bar_top = Some(i);
-            }
-            bar_bottom = Some(i);
-        }
-    }
-
-    let bar_top_row = bar_top.unwrap_or(gauge_top) as u32;
-    let bar_bottom_row = bar_bottom.unwrap_or(gauge_bottom) as u32;
-
-    // Find fish dot: look for `Other`-classified pixels (the fish sprite
-    // is typically purple/magenta, which doesn't classify as Blue or White).
-    // Only fall back to highest-V among Blue pixels if no Other pixels found.
-    let mut best_dot_row = (gauge_top + gauge_bottom) / 2; // fallback: center
-    let mut best_dot_v = -1.0f32;
-    let mut dot_color = [0u8; 3];
-
-    // Phase 1: prefer Other pixels (fish sprite color).
-    for i in gauge_top..=gauge_bottom {
-        if classes[i] == SkillPixel::Other && profile[i].v > best_dot_v {
-            best_dot_v = profile[i].v;
-            best_dot_row = i;
-            dot_color = [profile[i].r, profile[i].g, profile[i].b];
-        }
-    }
-
-    // Phase 2: if no Other pixels found, look for the most saturated
-    // non-white, non-border pixel (anti-aliased fish edges might classify
-    // as Blue but still have distinct saturation).
-    if best_dot_v < 0.0 {
-        let mut best_sat = -1.0f32;
-        for i in gauge_top..=gauge_bottom {
-            if classes[i] == SkillPixel::White || classes[i] == SkillPixel::Border {
-                continue;
-            }
-            if profile[i].s > best_sat {
-                best_sat = profile[i].s;
-                best_dot_row = i;
-                dot_color = [profile[i].r, profile[i].g, profile[i].b];
-            }
-        }
-    }
-
-    Some(SkillBarResult {
-        gauge_top: gauge_top as u32,
-        gauge_bottom: gauge_bottom as u32,
-        bar_top_row,
-        bar_bottom_row,
-        dot_row: best_dot_row as u32,
-        dot_color,
-    })
 }
 
 /// Classify a pixel row for the progress bar.
@@ -1139,8 +1006,9 @@ enum ProgressPixel {
 }
 
 fn classify_progress_pixel(px: &HsvRow) -> ProgressPixel {
-    // Green fill: hue 75°–140°, saturation >= 5%
-    if px.h >= 75.0 && px.h <= 140.0 && px.s > 0.05 {
+    // Green fill: hue 60°–165° (covers pastel, algae, and lime greens),
+    // any saturation above near-zero, and value above 30% (not too dark).
+    if px.h >= 60.0 && px.h <= 165.0 && px.s > 0.02 && px.v > 0.30 {
         return ProgressPixel::Green;
     }
     // Everything else is unfilled
@@ -1393,18 +1261,6 @@ mod tests {
     }
 
     #[test]
-    fn test_classify_skill_pixel() {
-        // Black border
-        assert_eq!(classify_skill_pixel(&HsvRow { h: 0.0, s: 0.0, v: 0.0, r: 0, g: 0, b: 0 }), SkillPixel::Border);
-        // White player bar
-        assert_eq!(classify_skill_pixel(&HsvRow { h: 0.0, s: 0.05, v: 0.9, r: 230, g: 230, b: 230 }), SkillPixel::White);
-        // Blue gauge background
-        assert_eq!(classify_skill_pixel(&HsvRow { h: 220.0, s: 0.7, v: 0.5, r: 38, g: 64, b: 128 }), SkillPixel::Blue);
-        // Fish dot (other)
-        assert_eq!(classify_skill_pixel(&HsvRow { h: 30.0, s: 0.8, v: 0.9, r: 230, g: 138, b: 46 }), SkillPixel::Other);
-    }
-
-    #[test]
     fn test_classify_progress_pixel() {
         // Black border
         assert_eq!(classify_progress_pixel(&HsvRow { h: 0.0, s: 0.0, v: 0.0, r: 0, g: 0, b: 0 }), ProgressPixel::Border);
@@ -1412,34 +1268,6 @@ mod tests {
         assert_eq!(classify_progress_pixel(&HsvRow { h: 120.0, s: 0.8, v: 0.7, r: 36, g: 179, b: 36 }), ProgressPixel::Green);
         // Grey unfilled
         assert_eq!(classify_progress_pixel(&HsvRow { h: 0.0, s: 0.05, v: 0.3, r: 77, g: 77, b: 77 }), ProgressPixel::Grey);
-    }
-
-    #[test]
-    fn test_analyze_skill_bar_synthetic() {
-        // Build a synthetic skill bar profile: border, blue, white, blue, border
-        let mut profile = Vec::new();
-        // 5 rows border
-        for _ in 0..5 { profile.push(HsvRow { h: 0.0, s: 0.0, v: 0.0, r: 0, g: 0, b: 0 }); }
-        // 30 rows blue (gauge top)
-        for _ in 0..30 { profile.push(HsvRow { h: 220.0, s: 0.7, v: 0.5, r: 38, g: 64, b: 128 }); }
-        // 1 row fish dot (orange)
-        profile.push(HsvRow { h: 30.0, s: 0.9, v: 0.95, r: 242, g: 145, b: 24 });
-        // 19 rows blue
-        for _ in 0..19 { profile.push(HsvRow { h: 220.0, s: 0.7, v: 0.5, r: 38, g: 64, b: 128 }); }
-        // 40 rows white (player bar)
-        for _ in 0..40 { profile.push(HsvRow { h: 0.0, s: 0.03, v: 0.95, r: 242, g: 242, b: 242 }); }
-        // 30 rows blue (gauge bottom)
-        for _ in 0..30 { profile.push(HsvRow { h: 220.0, s: 0.7, v: 0.5, r: 38, g: 64, b: 128 }); }
-        // 5 rows border
-        for _ in 0..5 { profile.push(HsvRow { h: 0.0, s: 0.0, v: 0.0, r: 0, g: 0, b: 0 }); }
-
-        let result = analyze_skill_bar(&profile, profile.len() as u32).unwrap();
-        assert_eq!(result.gauge_top, 5);
-        assert_eq!(result.gauge_bottom, profile.len() as u32 - 6);
-        assert_eq!(result.bar_top_row, 55); // first white row
-        assert_eq!(result.bar_bottom_row, 94); // last white row
-        assert_eq!(result.dot_row, 35); // the orange row
-        assert_eq!(result.dot_color, [242, 145, 24]);
     }
 
     #[test]

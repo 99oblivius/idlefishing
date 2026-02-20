@@ -23,10 +23,13 @@ pub mod shapes;
 pub mod tracker;
 pub mod detector;
 
+use candle_core::{DType, Device, Tensor};
+use candle_nn::{VarBuilder, VarMap};
 use image::RgbImage;
 use std::time::{Duration, Instant};
 
 use crate::config::VisionConfig;
+use crate::trainer::bar_cnn::BarCnnModel;
 
 // ---------------------------------------------------------------------------
 // Public result types
@@ -76,8 +79,6 @@ pub struct SkillCheckState {
     pub dot_acceleration: f32,
     /// Progress gauge fill level (0.0 = empty, 1.0 = full).
     pub progress: f32,
-    /// RGB color of the fish dot.
-    pub fish_color: [u8; 3],
     /// Timestamp of this observation (relative to pipeline start or an
     /// externally supplied epoch).
     pub timestamp: Duration,
@@ -88,14 +89,16 @@ pub struct SkillCheckState {
     /// Per-row RGB from progress bar center column strip.
     pub debug_progress_strip: Vec<[u8; 3]>,
     /// Raw row indices in warped image for debug markers.
-    pub debug_skill_gauge_top: u32,
-    pub debug_skill_gauge_bottom: u32,
     pub debug_skill_bar_top_row: u32,
     pub debug_skill_bar_bottom_row: u32,
     pub debug_skill_dot_row: u32,
     pub debug_progress_gauge_top: u32,
     pub debug_progress_gauge_bottom: u32,
     pub debug_progress_fill_row: u32,
+    /// Binary green classification mask for progress bar debugging.
+    pub debug_progress_green_mask: Vec<[u8; 3]>,
+    /// Raw 2D sampled grid for skill bar: `[row][col]` RGB pixels.
+    pub debug_skill_grid: Vec<Vec<[u8; 3]>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -114,6 +117,10 @@ pub struct VisionPipeline {
     frame_count: u64,
     detector: Option<detector::YoloDetector>,
     last_detection: Option<detector::DetectionResult>,
+    /// Bar profiler CNN for bar/fish position inference (replaces classical HSV).
+    bar_cnn: Option<BarCnnModel>,
+    /// Candle device for bar CNN inference.
+    bar_cnn_device: Device,
 }
 
 impl VisionPipeline {
@@ -128,6 +135,8 @@ impl VisionPipeline {
                 &config.model_path,
                 config.model_input_size,
                 config.detection_confidence,
+                config.bite_confidence,
+                config.bar_confidence,
             ) {
                 Ok(Some(det)) => {
                     tracing::info!("YOLO detector loaded: {}", config.model_path);
@@ -147,12 +156,46 @@ impl VisionPipeline {
             }
         };
 
+        // Load bar profiler CNN if configured.
+        let (bar_cnn, bar_cnn_device) = if !config.bar_cnn_path.is_empty()
+            && std::path::Path::new(&config.bar_cnn_path).exists()
+        {
+            let device = Device::new_cuda(0).unwrap_or(Device::Cpu);
+            let mut varmap = VarMap::new();
+            let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
+            match BarCnnModel::new(vb) {
+                Ok(model) => {
+                    match varmap.load(&config.bar_cnn_path) {
+                        Ok(()) => {
+                            tracing::info!("Bar CNN loaded: {}", config.bar_cnn_path);
+                            (Some(model), device)
+                        }
+                        Err(e) => {
+                            tracing::error!("Failed to load bar CNN weights: {:#}", e);
+                            (None, device)
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::error!("Failed to create bar CNN model: {:#}", e);
+                    (None, device)
+                }
+            }
+        } else {
+            if !config.bar_cnn_path.is_empty() {
+                tracing::warn!("Bar CNN model not found at '{}'", config.bar_cnn_path);
+            }
+            (None, Device::Cpu)
+        };
+
         Self {
             config,
             tracker,
             frame_count: 0,
             detector,
             last_detection: None,
+            bar_cnn,
+            bar_cnn_device,
         }
     }
 
@@ -241,7 +284,6 @@ impl VisionPipeline {
         let mut progress: Option<f32> = None;
         let mut bar_top_val: Option<f32> = None;
         let mut bar_bottom_val: Option<f32> = None;
-        let mut fish_color = [0u8; 3];
         let mut debug_elements: Option<shapes::SkillCheckElements> = None;
 
         if let Some(pair) = bar_pair {
@@ -278,61 +320,67 @@ impl VisionPipeline {
                 ((bb_max_y - bb_min_y) * inv_scale).ceil() as u32,
             ));
 
-            // Canonical rectangle dimensions for warping.
-            const CANONICAL_W: u32 = 20;
-            const CANONICAL_H: u32 = 256;
+            // Default positions used for training data when CNN hasn't run yet.
+            bar_position = Some(0.5);
+            dot_position = Some(0.5);
+            bar_top_val = Some(0.75);
+            bar_bottom_val = Some(0.25);
 
-            // Warp the skill bar to canonical space using RGB (not grayscale).
-            // Falls back to bounding-box crop + resize if homography fails.
-            let skill_warped =
-                if let Some(skill_transform) = perspective::bar_to_canonical(
-                    skill_corners,
-                    CANONICAL_W,
-                    CANONICAL_H,
-                ) {
-                    skill_transform.warp_rgb(frame)
-                } else {
-                    tracing::debug!("Skill bar homography failed, using bbox crop fallback");
-                    crop_corners_to_canonical(frame, skill_corners, CANONICAL_W, CANONICAL_H)
-                };
+            // Sample 1D HSV profiles along long edges (no homography needed).
+            const PROFILE_ROWS: u32 = 256;
+            const SKILL_SAMPLES: u32 = 20;
+            const PROGRESS_SAMPLES: u32 = 10;
 
-            // Warp the progress bar to canonical space.
-            let progress_warped =
-                if let Some(prog_transform) = perspective::bar_to_canonical(
-                    progress_corners,
-                    CANONICAL_W / 2,
-                    CANONICAL_H,
-                ) {
-                    prog_transform.warp_rgb(frame)
-                } else {
-                    tracing::debug!("Progress bar homography failed, using bbox crop fallback");
-                    crop_corners_to_canonical(frame, progress_corners, CANONICAL_W / 2, CANONICAL_H)
-                };
+            let skill_sample = perspective::sample_bar_profile(
+                frame, skill_corners, PROFILE_ROWS, SKILL_SAMPLES,
+            );
+            let progress_sample = perspective::sample_bar_profile(
+                frame, progress_corners, PROFILE_ROWS, PROGRESS_SAMPLES,
+            );
 
-            // Detect internal elements via HSV column scan.
-            // Always returns debug strips; analysis_ok indicates if positions are valid.
-            let elements =
-                shapes::detect_internal_elements_rgb(&skill_warped, &progress_warped);
-
-            // Progress fill is always available (decoupled from skill bar analysis).
+            // Classical pipeline runs only for progress fill + debug strip data.
+            let mut elements = shapes::detect_internal_elements_from_profiles(
+                skill_sample.profile, progress_sample.profile,
+            );
+            elements.debug_skill_grid = skill_sample.raw_grid.clone();
             progress = Some(elements.progress_fill);
 
-            if elements.analysis_ok {
-                tracing::debug!(
-                    "Internal elements: bar_top={:.3} bar_center={:.3} bar_bottom={:.3} dot={:.3} progress={:.3} fish_color={:?}",
-                    elements.player_bar_top, elements.player_bar_center, elements.player_bar_bottom,
-                    elements.fish_dot_position, elements.progress_fill, elements.fish_dot_color,
-                );
-                bar_top_val = Some(elements.player_bar_top);
-                bar_position = Some(elements.player_bar_center);
-                bar_bottom_val = Some(elements.player_bar_bottom);
-                dot_position = Some(elements.fish_dot_position);
-                fish_color = elements.fish_dot_color;
-            } else {
-                tracing::debug!(
-                    "Skill bar HSV analysis failed, progress_fill={:.3}",
-                    elements.progress_fill,
-                );
+            // Bar/fish detection: CNN only (no classical fallback).
+            if let Some(ref model) = self.bar_cnn {
+                match Self::grid_to_tensor(&skill_sample.raw_grid, &self.bar_cnn_device) {
+                    Ok(img_tensor) => {
+                        match crate::trainer::bar_cnn::infer(model, &img_tensor) {
+                            Ok([bt, bb, f]) => {
+                                let h = skill_sample.raw_grid.len() as f32;
+
+                                tracing::debug!(
+                                    "Bar CNN: bt={:.3} bb={:.3} fish={:.3} progress={:.3}",
+                                    bt, bb, f, elements.progress_fill,
+                                );
+
+                                bar_top_val = Some(bt);
+                                bar_position = Some((bt + bb) / 2.0);
+                                bar_bottom_val = Some(bb);
+                                dot_position = Some(f);
+
+                                // Debug markers: map [0,1] directly to row indices
+                                // CNN values are 1.0=top, 0.0=bottom
+                                let to_row = |v: f32| {
+                                    ((1.0 - v) * (h - 1.0)).round().clamp(0.0, h - 1.0) as u32
+                                };
+                                elements.skill_bar_top_row = to_row(bt);
+                                elements.skill_bar_bottom_row = to_row(bb);
+                                elements.skill_dot_row = to_row(f);
+                            }
+                            Err(e) => {
+                                tracing::warn!("Bar CNN inference failed: {:#}", e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("Bar CNN tensor build failed: {:#}", e);
+                    }
+                }
             }
             debug_elements = Some(elements);
         }
@@ -365,24 +413,7 @@ impl VisionPipeline {
                 (smoothed_bar, smoothed_bar)
             };
 
-            let (dss, dps, dsgt, dsgb, dsbtr, dsbbr, dsdr, dpgt, dpgb, dpfr) =
-                if let Some(ref el) = debug_elements {
-                    (
-                        el.debug_skill_strip.clone(),
-                        el.debug_progress_strip.clone(),
-                        el.skill_gauge_top_row,
-                        el.skill_gauge_bottom_row,
-                        el.skill_bar_top_row,
-                        el.skill_bar_bottom_row,
-                        el.skill_dot_row,
-                        el.progress_gauge_top_row,
-                        el.progress_gauge_bottom_row,
-                        el.progress_fill_row,
-                    )
-                } else {
-                    (Vec::new(), Vec::new(), 0, 0, 0, 0, 0, 0, 0, 0)
-                };
-
+            let el = &debug_elements;
             skill_check = Some(SkillCheckState {
                 bar_top: bt.clamp(0.0, 1.0),
                 bar_position: smoothed_bar,
@@ -393,22 +424,64 @@ impl VisionPipeline {
                 dot_velocity: self.tracker.dot_motion.velocity(),
                 dot_acceleration: self.tracker.dot_motion.acceleration(),
                 progress: progress.unwrap_or(0.0),
-                fish_color,
                 timestamp,
-                debug_skill_strip: dss,
-                debug_progress_strip: dps,
-                debug_skill_gauge_top: dsgt,
-                debug_skill_gauge_bottom: dsgb,
-                debug_skill_bar_top_row: dsbtr,
-                debug_skill_bar_bottom_row: dsbbr,
-                debug_skill_dot_row: dsdr,
-                debug_progress_gauge_top: dpgt,
-                debug_progress_gauge_bottom: dpgb,
-                debug_progress_fill_row: dpfr,
+                debug_skill_strip: el.as_ref().map_or_else(Vec::new, |e| e.debug_skill_strip.clone()),
+                debug_progress_strip: el.as_ref().map_or_else(Vec::new, |e| e.debug_progress_strip.clone()),
+                debug_skill_bar_top_row: el.as_ref().map_or(0, |e| e.skill_bar_top_row),
+                debug_skill_bar_bottom_row: el.as_ref().map_or(0, |e| e.skill_bar_bottom_row),
+                debug_skill_dot_row: el.as_ref().map_or(0, |e| e.skill_dot_row),
+                debug_progress_gauge_top: el.as_ref().map_or(0, |e| e.progress_gauge_top_row),
+                debug_progress_gauge_bottom: el.as_ref().map_or(0, |e| e.progress_gauge_bottom_row),
+                debug_progress_fill_row: el.as_ref().map_or(0, |e| e.progress_fill_row),
+                debug_progress_green_mask: el.as_ref().map_or_else(Vec::new, |e| e.debug_progress_green_mask.clone()),
+                debug_skill_grid: el.as_ref().map_or_else(Vec::new, |e| e.debug_skill_grid.clone()),
             });
         }
 
         (skill_check, bar_pair.clone())
+    }
+
+    pub fn set_bite_confidence(&mut self, threshold: f32) {
+        if let Some(ref mut det) = self.detector {
+            det.set_bite_confidence(threshold);
+        }
+    }
+
+    pub fn set_bar_confidence(&mut self, threshold: f32) {
+        if let Some(ref mut det) = self.detector {
+            det.set_bar_confidence(threshold);
+        }
+    }
+
+    /// Convert a raw 2D RGB grid `[row][col]` into a `(1, 3, H, W)` f32 tensor.
+    fn grid_to_tensor(
+        grid: &[Vec<[u8; 3]>],
+        device: &Device,
+    ) -> anyhow::Result<Tensor> {
+        let h = grid.len();
+        if h == 0 {
+            anyhow::bail!("empty grid");
+        }
+        let w = grid[0].len();
+        if w == 0 {
+            anyhow::bail!("empty grid row");
+        }
+
+        // Build CHW f32 buffer normalized to [0,1]
+        let mut chw = vec![0.0f32; 3 * h * w];
+        for y in 0..h {
+            let row = &grid[y];
+            for x in 0..w.min(row.len()) {
+                let px = row[x];
+                let idx = y * w + x;
+                chw[idx] = px[0] as f32 / 255.0;           // R
+                chw[h * w + idx] = px[1] as f32 / 255.0;   // G
+                chw[2 * h * w + idx] = px[2] as f32 / 255.0; // B
+            }
+        }
+
+        let tensor = Tensor::from_vec(chw, (1, 3, h, w), device)?;
+        Ok(tensor)
     }
 
     /// Return the current frame count (number of frames processed so far).
@@ -428,30 +501,6 @@ impl VisionPipeline {
     pub fn reset_tracking(&mut self) {
         self.tracker.reset();
     }
-}
-
-/// Fallback when homography fails: crop the bounding box of the 4 corners
-/// from the frame and resize to canonical dimensions. Gives real pixel data
-/// instead of a black image.
-fn crop_corners_to_canonical(
-    frame: &image::RgbImage,
-    corners: &[nalgebra::Point2<f32>; 4],
-    canonical_w: u32,
-    canonical_h: u32,
-) -> image::RgbImage {
-    let fw = frame.width();
-    let fh = frame.height();
-
-    let min_x = corners.iter().map(|c| c.x).fold(f32::MAX, f32::min).max(0.0) as u32;
-    let min_y = corners.iter().map(|c| c.y).fold(f32::MAX, f32::min).max(0.0) as u32;
-    let max_x = (corners.iter().map(|c| c.x).fold(f32::MIN, f32::max).ceil() as u32).min(fw);
-    let max_y = (corners.iter().map(|c| c.y).fold(f32::MIN, f32::max).ceil() as u32).min(fh);
-
-    let crop_w = max_x.saturating_sub(min_x).max(1);
-    let crop_h = max_y.saturating_sub(min_y).max(1);
-
-    let cropped = image::imageops::crop_imm(frame, min_x, min_y, crop_w, crop_h).to_image();
-    image::imageops::resize(&cropped, canonical_w, canonical_h, image::imageops::FilterType::Triangle)
 }
 
 // ---------------------------------------------------------------------------

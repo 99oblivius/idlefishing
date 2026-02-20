@@ -12,6 +12,8 @@ pub struct Config {
     pub overlay: OverlayConfig,
     pub brain: BrainConfig,
     pub training: TrainingConfig,
+    #[serde(default)]
+    pub annotator: AnnotatorConfig,
 }
 
 /// Screen capture configuration
@@ -46,8 +48,19 @@ pub struct VisionConfig {
     pub model_path: String,
     /// Minimum confidence threshold for YOLO detections.
     pub detection_confidence: f32,
+    /// Per-class confidence: bite indicator (overrides detection_confidence when set).
+    #[serde(default)]
+    pub bite_confidence: Option<f32>,
+    /// Per-class confidence: skill/progress bars (overrides detection_confidence when set).
+    #[serde(default)]
+    pub bar_confidence: Option<f32>,
     /// Model input size (must match training export).
     pub model_input_size: u32,
+
+    /// Path to bar profiler CNN model (safetensors). When set, replaces
+    /// classical HSV analysis for bar/fish detection.
+    #[serde(default)]
+    pub bar_cnn_path: String,
 }
 
 /// Optional HSV color hints for disambiguation
@@ -109,6 +122,54 @@ pub struct TrainingConfig {
     pub human_override_weight: f32,
 }
 
+/// Annotator UI persistent settings
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnnotatorConfig {
+    /// Active training mode: "detector", "profiler", "agent"
+    pub mode: String,
+
+    // Detector training
+    pub detector_imgsz: u32,
+    pub detector_epochs: u32,
+    pub detector_patience: u32,
+
+    // Profiler (bar CNN) training
+    pub profiler_epochs: u32,
+    pub profiler_learning_rate: f64,
+    pub profiler_batch_size: u32,
+    pub profiler_val_split: f64,
+    #[serde(default = "default_profiler_patience")]
+    pub profiler_patience: u32,
+
+    // Profiler UI state
+    /// Active scalar: "bar_top", "bar_bottom", "fish"
+    pub profiler_active_scalar: String,
+    /// Whether onion skin overlay is enabled
+    pub profiler_show_onion: bool,
+}
+
+impl Default for AnnotatorConfig {
+    fn default() -> Self {
+        Self {
+            mode: "detector".to_string(),
+            detector_imgsz: 640,
+            detector_epochs: 2000,
+            detector_patience: 50,
+            profiler_epochs: 200,
+            profiler_learning_rate: 0.001,
+            profiler_batch_size: 32,
+            profiler_val_split: 0.15,
+            profiler_patience: 30,
+            profiler_active_scalar: "fish".to_string(),
+            profiler_show_onion: true,
+        }
+    }
+}
+
+fn default_profiler_patience() -> u32 {
+    30
+}
+
 impl Config {
     /// Load configuration from a TOML file
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
@@ -120,6 +181,16 @@ impl Config {
             .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
 
         Ok(config)
+    }
+
+    /// Save configuration to a TOML file.
+    pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<()> {
+        let path = path.as_ref();
+        let content = toml::to_string_pretty(self)
+            .with_context(|| "Failed to serialize config to TOML")?;
+        std::fs::write(path, content)
+            .with_context(|| format!("Failed to write config file: {}", path.display()))?;
+        Ok(())
     }
 
     /// Load configuration from config.toml, or use defaults if not found
@@ -142,6 +213,7 @@ impl Default for Config {
             overlay: OverlayConfig::default(),
             brain: BrainConfig::default(),
             training: TrainingConfig::default(),
+            annotator: AnnotatorConfig::default(),
         }
     }
 }
@@ -174,7 +246,12 @@ impl Default for VisionConfig {
             // YOLO
             model_path: String::new(),
             detection_confidence: 0.25,
+            bite_confidence: None,
+            bar_confidence: None,
             model_input_size: 640,
+
+            // Bar profiler CNN
+            bar_cnn_path: String::new(),
         }
     }
 }

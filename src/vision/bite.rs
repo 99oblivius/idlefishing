@@ -19,7 +19,3 @@ pub struct BiteDetection {
     /// Approximate radius/size of the detected indicator in pixels.
     pub radius: u32,
 }
-
-/// Minimum confidence score to accept a bite detection. Filters out weak
-/// false positives (e.g. fishing rod tips, scene elements with faint symmetry).
-pub const MIN_BITE_CONFIDENCE: f32 = 0.333;
