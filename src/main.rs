@@ -8,7 +8,7 @@ mod brain;
 mod capture;
 mod config;
 mod controller;
-mod osc;
+mod input;
 mod overlay;
 mod runtime;
 #[allow(dead_code)]
@@ -259,7 +259,7 @@ fn run_foreground(config: config::Config, enable_overlay: bool) -> Result<()> {
                 // No profiler capture in headless daemon mode
                 let profiler_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let profiler_tx = std::sync::Arc::new(std::sync::Mutex::new(None));
-                runtime::run_async(config_clone, overlay_tx, shutdown_rx, bite_conf, bar_conf, profiler_flag, profiler_tx).await
+                runtime::run_async(config_clone, overlay_tx, shutdown_rx, bite_conf, bar_conf, profiler_flag, profiler_tx, None).await
             })
         })
         .context("Failed to spawn Tokio thread")?;
