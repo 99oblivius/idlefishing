@@ -6,10 +6,11 @@
 use gtk4::glib;
 use gtk4::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 // ---------------------------------------------------------------------------
@@ -32,6 +33,339 @@ pub struct LabelSidecar {
     pub height: u32,
     pub annotations: Vec<Annotation>,
 }
+
+// ---------------------------------------------------------------------------
+// Training mode / Profiler types
+// ---------------------------------------------------------------------------
+
+/// Which training workflow is active in the annotator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrainingMode {
+    /// YOLO bounding-box annotation (existing default behavior).
+    Detector,
+    /// Bar-analysis scalar labeling on 20×256 profile images.
+    Profiler,
+    /// Gameplay RL training (unimplemented — greyed out).
+    Agent,
+}
+
+/// Which scalar value the user is placing in Profiler mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProfilerScalar {
+    BarTop,
+    BarBottom,
+    Fish,
+}
+
+impl ProfilerScalar {
+    fn label(self) -> &'static str {
+        match self {
+            Self::BarTop => "Bar Top",
+            Self::BarBottom => "Bar Bottom",
+            Self::Fish => "Fish",
+        }
+    }
+
+}
+
+/// Label data for a single profiler frame (JSON sidecar).
+/// Only the three scalar positions matter for CNN training.
+/// Old files may contain extra keys (skill_corners, progress_corners)
+/// which are silently ignored on load thanks to default serde behavior.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ProfilerLabel {
+    bar_top: Option<f32>,
+    bar_bottom: Option<f32>,
+    fish: Option<f32>,
+    #[serde(skip)]
+    modified: bool,
+}
+
+/// Persistent state for the Profiler workflow.
+struct ProfilerState {
+    /// Sorted list of 20×256 profile PNG paths.
+    frames: Vec<PathBuf>,
+    /// Current frame index within `frames`.
+    current_index: usize,
+    /// In-memory label cache, keyed by frame path.
+    labels: HashMap<PathBuf, ProfilerLabel>,
+    /// Which scalar the user is currently placing.
+    active_scalar: ProfilerScalar,
+    /// Whether the user is currently holding click to label.
+    is_labeling: bool,
+    /// Root directory for profiler data (bar_analysis/).
+    data_dir: PathBuf,
+    /// Cached cairo surface for the current profile image.
+    current_surface: Option<cairo::ImageSurface>,
+    /// Dimensions of the current profile image (usually 20×256).
+    img_width: u32,
+    img_height: u32,
+    /// Current cursor Y in widget coords (for guide line).
+    cursor_y: f64,
+    /// Whether onion skin overlay is visible (toggled with O key).
+    show_onion: bool,
+}
+
+impl ProfilerState {
+    fn new(data_dir: PathBuf) -> Self {
+        let frames_dir = data_dir.join("frames");
+        let _ = std::fs::create_dir_all(&frames_dir);
+        let _ = std::fs::create_dir_all(data_dir.join("labels"));
+
+        let mut frames = scan_profiler_frames(&frames_dir);
+        frames.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+
+        Self {
+            frames,
+            current_index: 0,
+            labels: HashMap::new(),
+            active_scalar: ProfilerScalar::Fish,
+            is_labeling: false,
+            data_dir,
+            current_surface: None,
+            img_width: 0,
+            img_height: 0,
+            cursor_y: 0.0,
+            show_onion: true,
+        }
+    }
+
+    fn current_frame(&self) -> Option<&Path> {
+        self.frames.get(self.current_index).map(|p| p.as_path())
+    }
+
+    fn load_current(&mut self) {
+        if let Some(path) = self.current_frame().map(|p| p.to_path_buf()) {
+            if let Some((surface, w, h)) = load_image_surface(&path) {
+                self.img_width = w;
+                self.img_height = h;
+                self.current_surface = Some(surface);
+            } else {
+                self.current_surface = None;
+            }
+            // Load label from cache or disk
+            if !self.labels.contains_key(&path) {
+                if let Some(label) = load_profiler_label(&self.data_dir, &path) {
+                    self.labels.insert(path, label);
+                }
+            }
+        }
+    }
+
+    fn save_label(&mut self, path: &Path) {
+        if let Some(label) = self.labels.get_mut(path) {
+            if label.modified {
+                save_profiler_label(&self.data_dir, path, label);
+                label.modified = false;
+            }
+        }
+    }
+
+    fn save_current(&mut self) {
+        if let Some(path) = self.current_frame().map(|p| p.to_path_buf()) {
+            self.save_label(&path);
+        }
+    }
+
+    fn navigate(&mut self, delta: isize) {
+        if self.frames.is_empty() {
+            return;
+        }
+        self.save_current();
+        let new_idx = self.current_index as isize + delta;
+        if new_idx >= 0 && (new_idx as usize) < self.frames.len() {
+            self.current_index = new_idx as usize;
+            self.load_current();
+        }
+    }
+
+    fn navigate_to(&mut self, target: usize) {
+        if self.frames.is_empty() || target == self.current_index {
+            return;
+        }
+        self.save_current();
+        self.current_index = target.min(self.frames.len() - 1);
+        self.load_current();
+    }
+
+    /// Permanently delete the current profiler frame and its label.
+    fn delete_current_frame(&mut self) {
+        if self.frames.is_empty() {
+            return;
+        }
+        let path = self.frames[self.current_index].clone();
+
+        // Remove from label cache
+        self.labels.remove(&path);
+
+        // Delete the PNG
+        let _ = std::fs::remove_file(&path);
+
+        // Delete the JSON label
+        let json = profiler_label_path(&self.data_dir, &path);
+        let _ = std::fs::remove_file(&json);
+
+        tracing::info!("Deleted profiler frame: {}", path.display());
+
+        // Remove from list and adjust index
+        self.frames.remove(self.current_index);
+        if self.frames.is_empty() {
+            self.current_index = 0;
+            self.current_surface = None;
+        } else {
+            if self.current_index >= self.frames.len() {
+                self.current_index = self.frames.len() - 1;
+            }
+            self.load_current();
+        }
+    }
+
+    fn refresh_frames(&mut self) {
+        self.save_current();
+        let current_path = self.current_frame().map(|p| p.to_path_buf());
+        let frames_dir = self.data_dir.join("frames");
+        let mut frames = scan_profiler_frames(&frames_dir);
+        frames.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+        let new_index = if let Some(ref current) = current_path {
+            frames.iter().position(|p| p == current).unwrap_or(0)
+        } else {
+            0
+        };
+        self.frames = frames;
+        self.current_index = new_index;
+        self.load_current();
+    }
+
+    fn labeled_count(&self) -> usize {
+        self.frames
+            .iter()
+            .filter(|p| {
+                self.labels
+                    .get(*p)
+                    .map(|l| l.bar_top.is_some() || l.bar_bottom.is_some() || l.fish.is_some())
+                    .unwrap_or_else(|| {
+                        profiler_label_path(&self.data_dir, p).exists()
+                    })
+            })
+            .count()
+    }
+
+    fn status_text(&self) -> String {
+        if self.frames.is_empty() {
+            return "Profiler: No frames".to_string();
+        }
+        let labeled = self.labeled_count();
+        format!(
+            "Frame {}/{} -- {} -- {} labeled",
+            self.current_index + 1,
+            self.frames.len(),
+            self.active_scalar.label(),
+            labeled,
+        )
+    }
+
+    /// Set the active scalar for the current frame from a cursor Y position.
+    /// `norm` is [0.0, 1.0] where 0.0 = bottom (row 255), 1.0 = top (row 0).
+    fn set_scalar(&mut self, norm: f32) {
+        let path = match self.current_frame() {
+            Some(p) => p.to_path_buf(),
+            None => return,
+        };
+        let label = self.labels.entry(path).or_insert_with(|| ProfilerLabel {
+            bar_top: None,
+            bar_bottom: None,
+            fish: None,
+            modified: false,
+        });
+        let val = Some(norm.clamp(0.0, 1.0));
+        match self.active_scalar {
+            ProfilerScalar::BarTop => label.bar_top = val,
+            ProfilerScalar::BarBottom => label.bar_bottom = val,
+            ProfilerScalar::Fish => label.fish = val,
+        }
+        label.modified = true;
+    }
+}
+
+/// Scan a directory for profile PNG frames.
+fn scan_profiler_frames(frames_dir: &Path) -> Vec<PathBuf> {
+    let mut frames = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(frames_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().map_or(false, |e| e == "png") {
+                frames.push(path);
+            }
+        }
+    }
+    frames
+}
+
+/// Path for a profiler label JSON sidecar.
+fn profiler_label_path(data_dir: &Path, frame_path: &Path) -> PathBuf {
+    let stem = frame_path.file_stem().unwrap_or_default();
+    data_dir.join("labels").join(format!("{}.json", stem.to_string_lossy()))
+}
+
+/// Load a profiler label from disk.
+fn load_profiler_label(data_dir: &Path, frame_path: &Path) -> Option<ProfilerLabel> {
+    let json_path = profiler_label_path(data_dir, frame_path);
+    let data = std::fs::read_to_string(&json_path).ok()?;
+    serde_json::from_str::<ProfilerLabel>(&data).ok()
+}
+
+/// Save a profiler label to disk.
+fn save_profiler_label(data_dir: &Path, frame_path: &Path, label: &ProfilerLabel) {
+    let labels_dir = data_dir.join("labels");
+    let _ = std::fs::create_dir_all(&labels_dir);
+    let json_path = profiler_label_path(data_dir, frame_path);
+    if let Ok(json) = serde_json::to_string_pretty(label) {
+        let _ = std::fs::write(&json_path, json);
+    }
+}
+
+/// Next sequence number for profiler frame naming (ba_NNNNNN.png).
+fn next_profiler_seq(frames_dir: &Path) -> u32 {
+    let mut max_seq = 0u32;
+    if let Ok(entries) = std::fs::read_dir(frames_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if let Some(stem) = name.strip_suffix(".png") {
+                if let Some(num_str) = stem.strip_prefix("ba_") {
+                    if let Ok(n) = num_str.parse::<u32>() {
+                        max_seq = max_seq.max(n);
+                    }
+                }
+            }
+        }
+    }
+    max_seq + 1
+}
+
+/// Convert cursor widget Y to normalized profiler scalar [0.0, 1.0].
+/// Returns None if cursor is outside the image area.
+fn profiler_cursor_to_norm(
+    profiler: &ProfilerState,
+    state: &AnnotatorState,
+    _wx: f64,
+    wy: f64,
+    widget_w: f64,
+    widget_h: f64,
+) -> Option<f32> {
+    let img_w = profiler.img_width as f64;
+    let img_h = profiler.img_height as f64;
+    if img_w < 1.0 || img_h < 1.0 {
+        return None;
+    }
+    let base = (widget_w / img_w).min(widget_h / img_h);
+    let scale = base * state.zoom;
+    let oy = (widget_h - img_h * scale) / 2.0 + state.pan_y;
+    let row_y = (wy - oy) / scale;
+    let norm = 1.0 - row_y / (img_h - 1.0);
+    Some((norm as f32).clamp(0.0, 1.0))
+}
+
+use crate::runtime::ProfilerCaptureFrame;
 
 /// What kind of drag is in progress.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -65,6 +399,12 @@ struct AnnotatorState {
     pan_y: f64,
     /// In-memory clipboard for copy/paste of annotations between images.
     clipboard: Vec<Annotation>,
+    /// Active training mode (Detector / Profiler / Agent).
+    training_mode: TrainingMode,
+    /// Profiler workflow state (bar-analysis labeling).
+    profiler: ProfilerState,
+    /// Persistent annotator settings (training params, mode).
+    annotator_config: crate::config::AnnotatorConfig,
 }
 
 const CLASS_NAMES: [&str; 3] = ["bite", "skillbar", "progressbar"];
@@ -315,6 +655,30 @@ impl AnnotatorState {
         // images (in flat images/) after already-split images (in train/val/).
         images.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
 
+        // Profiler data lives in bar_analysis/ sibling to training_data/
+        let profiler_dir = data_dir.parent()
+            .unwrap_or(data_dir.as_path())
+            .join("bar_analysis");
+
+        // Load persistent annotator settings from config.toml
+        let annotator_config = crate::config::Config::load("config.toml")
+            .map(|c| c.annotator)
+            .unwrap_or_default();
+
+        let training_mode = match annotator_config.mode.as_str() {
+            "profiler" => TrainingMode::Profiler,
+            "agent" => TrainingMode::Agent,
+            _ => TrainingMode::Detector,
+        };
+
+        let mut profiler = ProfilerState::new(profiler_dir);
+        profiler.active_scalar = match annotator_config.profiler_active_scalar.as_str() {
+            "bar_top" => ProfilerScalar::BarTop,
+            "bar_bottom" => ProfilerScalar::BarBottom,
+            _ => ProfilerScalar::Fish,
+        };
+        profiler.show_onion = annotator_config.profiler_show_onion;
+
         Self {
             images,
             current_index: 0,
@@ -329,6 +693,17 @@ impl AnnotatorState {
             pan_x: 0.0,
             pan_y: 0.0,
             clipboard: Vec::new(),
+            training_mode,
+            profiler,
+            annotator_config,
+        }
+    }
+
+    /// Persist the annotator config section to config.toml without clobbering other sections.
+    fn save_annotator_config(&self) {
+        if let Ok(mut cfg) = crate::config::Config::load("config.toml") {
+            cfg.annotator = self.annotator_config.clone();
+            let _ = cfg.save("config.toml");
         }
     }
 
@@ -1512,6 +1887,9 @@ fn draw_chart(
     scale: ChartScale,
     filter_perfect: bool,
 ) {
+    // Isolate all Cairo state changes so consecutive draw_chart calls don't leak.
+    let _ = cr.save();
+
     let margin_left = 55.0;
     let margin_right = 10.0;
     let margin_top = 24.0;
@@ -1553,10 +1931,11 @@ fn draw_chart(
     let _ = cr.show_text(title);
 
     if metrics.epochs.is_empty() || plot_w <= 0.0 || plot_h <= 0.0 {
+        let _ = cr.restore();
         return;
     }
 
-    // Compute Y range in scaled domain
+    // Compute Y range in scaled domain from ALL data points
     let (s_min, s_max) = {
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
@@ -1576,18 +1955,49 @@ fn draw_chart(
                 }
             }
         }
-        if lo >= hi {
-            lo = to_scale(0.01);
-            hi = to_scale(if scale == ChartScale::InvLog { 0.99 } else { 1.0 });
+        if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+            // Sensible fallback ranges per scale type
+            match scale {
+                ChartScale::Log => {
+                    lo = -6.0; // 1e-6
+                    hi = 0.0;  // 1e0
+                }
+                ChartScale::InvLog => {
+                    lo = to_scale(0.01);
+                    hi = to_scale(0.99);
+                }
+                ChartScale::Linear => {
+                    // Use the single value (if any) ± 10%, or [0, 1] if empty
+                    if lo.is_finite() {
+                        let v = lo;
+                        let margin = v.abs().max(0.1) * 0.1;
+                        lo = v - margin;
+                        hi = v + margin;
+                    } else {
+                        lo = 0.0;
+                        hi = 1.0;
+                    }
+                }
+            }
         }
-        // For log scale, clamp to nearest magnitude (integer powers of 10)
-        if scale == ChartScale::Log {
-            lo = lo.floor();
-            hi = hi.ceil();
-        } else {
-            let pad = (hi - lo) * 0.05;
-            lo -= pad;
-            hi += pad;
+        // Pad the range so data points aren't right at the edges
+        match scale {
+            ChartScale::Log => {
+                // Snap to integer powers of 10, then ensure at least 1 magnitude span
+                lo = lo.floor();
+                hi = hi.ceil();
+                if hi <= lo { hi = lo + 1.0; }
+            }
+            _ => {
+                // Snap to the next nearest magnitude step (like the Log charts).
+                // Find the order-of-magnitude step from the data range,
+                // then floor lo and ceil hi to that step.
+                let span = (hi - lo).abs().max(1e-12);
+                let mag = 10.0_f64.powf(span.log10().floor() - 1.0); // one digit finer than span
+                lo = (lo / mag).floor() * mag;
+                hi = (hi / mag).ceil() * mag;
+                if hi <= lo { hi = lo + mag; }
+            }
         }
         (lo, hi)
     };
@@ -1668,6 +2078,12 @@ fn draw_chart(
     cr.rectangle(plot_x, plot_y, plot_w, plot_h);
     let _ = cr.stroke();
 
+    // Clip data lines to the plot area so they never bleed outside the axes
+    // or into neighboring charts.
+    let _ = cr.save();
+    cr.rectangle(plot_x, plot_y, plot_w, plot_h);
+    cr.clip();
+
     // Draw lines
     let mut legend_entries: Vec<(&str, (f64, f64, f64))> = Vec::new();
     for (ci, name) in column_names.iter().enumerate() {
@@ -1691,6 +2107,7 @@ fn draw_chart(
                 }
                 let sv = to_scale(v);
                 if !sv.is_finite() {
+                    started = false;
                     continue;
                 }
                 let sx = plot_x + (metrics.epochs[i] - x_min) / x_range * plot_w;
@@ -1709,6 +2126,9 @@ fn draw_chart(
             legend_entries.push((short, color));
         }
     }
+
+    // Restore from clip so legend draws without clipping
+    let _ = cr.restore();
 
     // Legend (top-right corner of chart)
     if !legend_entries.is_empty() {
@@ -1732,6 +2152,9 @@ fn draw_chart(
             ly += 12.0;
         }
     }
+
+    // Restore outer save — fully isolates this chart's state
+    let _ = cr.restore();
 }
 
 /// Draw all 4 charts on the training plot DrawingArea.
@@ -2156,7 +2579,7 @@ fn open_training_dialog(
             imgsz_box.set_margin_top(8);
             let imgsz_label = gtk4::Label::new(Some("Model input size:"));
             let imgsz_spin = gtk4::SpinButton::with_range(320.0, 1280.0, 32.0);
-            imgsz_spin.set_value(640.0);
+            imgsz_spin.set_value(annotator_state.borrow().annotator_config.detector_imgsz as f64);
             imgsz_spin.set_digits(0);
             let imgsz_hint = gtk4::Label::new(Some("px (square)"));
             imgsz_box.append(&imgsz_label);
@@ -2169,7 +2592,7 @@ fn open_training_dialog(
             epochs_box.set_margin_top(4);
             let epochs_label = gtk4::Label::new(Some("Max epochs:"));
             let epochs_spin = gtk4::SpinButton::with_range(50.0, 10000.0, 50.0);
-            epochs_spin.set_value(2000.0);
+            epochs_spin.set_value(annotator_state.borrow().annotator_config.detector_epochs as f64);
             epochs_spin.set_digits(0);
             epochs_box.append(&epochs_label);
             epochs_box.append(&epochs_spin);
@@ -2180,7 +2603,7 @@ fn open_training_dialog(
             patience_box.set_margin_top(4);
             let patience_label = gtk4::Label::new(Some("Early stop patience:"));
             let patience_spin = gtk4::SpinButton::with_range(10.0, 500.0, 10.0);
-            patience_spin.set_value(50.0);
+            patience_spin.set_value(annotator_state.borrow().annotator_config.detector_patience as f64);
             patience_spin.set_digits(0);
             let patience_hint = gtk4::Label::new(Some("epochs without improvement"));
             patience_hint.add_css_class("dim-label");
@@ -2238,10 +2661,20 @@ fn open_training_dialog(
             let dialog_for_result = dialog_ref.clone();
             let plot_metrics_for_start = Rc::clone(&plot_metrics_for_train);
             let plot_area_for_start = plot_area_for_train.clone();
+            let annotator_state_for_start = Rc::clone(&annotator_state);
             start_btn.connect_clicked(move |_| {
                 let imgsz = imgsz_spin.value() as u32;
                 let epochs = epochs_spin.value() as u32;
                 let patience = patience_spin.value() as u32;
+
+                // Save training params to config
+                {
+                    let mut st = annotator_state_for_start.borrow_mut();
+                    st.annotator_config.detector_imgsz = imgsz;
+                    st.annotator_config.detector_epochs = epochs;
+                    st.annotator_config.detector_patience = patience;
+                    st.save_annotator_config();
+                }
 
                 // Build device string from selected GPUs
                 let device_str = if gpu_checks.is_empty() {
@@ -2467,6 +2900,596 @@ fn open_training_dialog(
             });
 
             chooser.present();
+        });
+    }
+
+    dialog.present();
+}
+
+// ---------------------------------------------------------------------------
+// Profiler CNN Training Dialog
+// ---------------------------------------------------------------------------
+
+/// Draw the profiler training plot: 1×2 grid with Loss (MSE) and Per-Scalar MAE.
+fn draw_profiler_training_plot(
+    cr: &cairo::Context,
+    width: f64,
+    height: f64,
+    metrics: &TrainingMetrics,
+) {
+    // Dark background fill
+    cr.set_source_rgb(0.059, 0.059, 0.137);
+    cr.rectangle(0.0, 0.0, width, height);
+    let _ = cr.fill();
+
+    if metrics.epochs.is_empty() {
+        cr.set_source_rgba(0.5, 0.5, 0.55, 1.0);
+        cr.set_font_size(16.0);
+        let msg = "No training data";
+        let (msg_w, msg_h) = cr.text_extents(msg)
+            .map(|e| (e.width(), e.height()))
+            .unwrap_or((0.0, 0.0));
+        cr.move_to((width - msg_w) / 2.0, (height + msg_h) / 2.0);
+        let _ = cr.show_text(msg);
+        return;
+    }
+
+    let gap = 4.0;
+    let cw = (width - gap) / 2.0;
+    let ch = height;
+
+    // Left: Loss (MSE) — log scale
+    draw_chart(cr, 0.0, 0.0, cw, ch, "Loss (MSE)", metrics,
+        &["train_loss", "val_loss"],
+        ChartScale::Log, false);
+
+    // Right: Per-Scalar MAE — linear scale
+    draw_chart(cr, cw + gap, 0.0, cw, ch, "Per-Scalar MAE", metrics,
+        &["mae_bar_top", "mae_bar_bottom", "mae_fish"],
+        ChartScale::Linear, false);
+}
+
+/// Open the profiler CNN training dialog as a secondary window.
+fn open_profiler_training_dialog(
+    parent: &gtk4::ApplicationWindow,
+    profiler_data_dir: &Path,
+    annotator_state: Rc<RefCell<AnnotatorState>>,
+) {
+    let dialog = gtk4::Window::builder()
+        .title("Bar CNN Training")
+        .default_width(800)
+        .default_height(500)
+        .transient_for(parent)
+        .modal(false)
+        .build();
+
+    let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    vbox.set_margin_start(8);
+    vbox.set_margin_end(8);
+    vbox.set_margin_top(8);
+    vbox.set_margin_bottom(8);
+
+    // Button row
+    let btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let prepare_btn = gtk4::Button::with_label("Prepare Dataset");
+    let train_btn = gtk4::Button::with_label("Train Model");
+    let toggle_view_btn = gtk4::Button::with_label("Show Console");
+    let close_btn = gtk4::Button::with_label("Close");
+    btn_row.append(&prepare_btn);
+    btn_row.append(&train_btn);
+    btn_row.append(&toggle_view_btn);
+    btn_row.append(&close_btn);
+    vbox.append(&btn_row);
+
+    // Shared training metrics data for the plot
+    let plot_metrics: Rc<RefCell<TrainingMetrics>> = Rc::new(RefCell::new(TrainingMetrics::default()));
+
+    // Training plot DrawingArea
+    let plot_area = gtk4::DrawingArea::new();
+    plot_area.set_vexpand(true);
+    plot_area.set_hexpand(true);
+    {
+        let metrics_for_draw = Rc::clone(&plot_metrics);
+        plot_area.set_draw_func(move |_area, cr, width, height| {
+            let m = metrics_for_draw.borrow();
+            draw_profiler_training_plot(cr, width as f64, height as f64, &m);
+        });
+    }
+
+    // Console output area
+    let text_view = gtk4::TextView::new();
+    text_view.set_editable(false);
+    text_view.set_monospace(true);
+    text_view.set_wrap_mode(gtk4::WrapMode::None);
+    let buffer = text_view.buffer();
+
+    let scroll = gtk4::ScrolledWindow::new();
+    scroll.set_child(Some(&text_view));
+    scroll.set_vexpand(true);
+    scroll.set_hexpand(true);
+    scroll.set_min_content_height(300);
+
+    // Stack to switch between plot and console
+    let view_stack = gtk4::Stack::new();
+    view_stack.set_vexpand(true);
+    view_stack.set_hexpand(true);
+    view_stack.add_named(&plot_area, Some("plot"));
+    view_stack.add_named(&scroll, Some("console"));
+    view_stack.set_visible_child_name("plot");
+    vbox.append(&view_stack);
+
+    // Toggle button to switch views
+    {
+        let view_stack = view_stack.clone();
+        toggle_view_btn.connect_clicked(move |btn| {
+            let current = view_stack.visible_child_name();
+            if current.as_ref().map(|s| s.as_str()) == Some("plot") {
+                view_stack.set_visible_child_name("console");
+                btn.set_label("Show Plot");
+            } else {
+                view_stack.set_visible_child_name("plot");
+                btn.set_label("Show Console");
+            }
+        });
+    }
+
+    dialog.set_child(Some(&vbox));
+
+    // Shared stop flag for training cancellation on window close.
+    let training_stop_flag: Rc<RefCell<Option<Arc<AtomicBool>>>> = Rc::new(RefCell::new(None));
+
+    // Close button
+    {
+        let dialog = dialog.clone();
+        let stop = Rc::clone(&training_stop_flag);
+        close_btn.connect_clicked(move |_| {
+            if let Some(flag) = stop.borrow().as_ref() {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            dialog.close();
+        });
+    }
+
+    // Also stop training when the window is destroyed (e.g. WM close button)
+    {
+        let stop = Rc::clone(&training_stop_flag);
+        dialog.connect_destroy(move |_| {
+            if let Some(flag) = stop.borrow().as_ref() {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+    }
+
+    // Prepare Dataset button
+    {
+        let profiler_data_dir = profiler_data_dir.to_path_buf();
+        let buffer = buffer.clone();
+        let text_view = text_view.clone();
+        let annotator_state_for_prepare = Rc::clone(&annotator_state);
+        let dialog_for_prepare = dialog.clone();
+        prepare_btn.connect_clicked(move |btn| {
+            btn.set_sensitive(false);
+            {
+                let mut end = buffer.end_iter();
+                buffer.insert(&mut end, "> Preparing profiler dataset...\n");
+            }
+
+            let val_ratio = annotator_state_for_prepare.borrow().annotator_config.profiler_val_split;
+
+            // Create progress popup
+            let progress_popup = gtk4::Window::builder()
+                .title("Preparing Dataset")
+                .default_width(400)
+                .default_height(100)
+                .transient_for(&dialog_for_prepare)
+                .modal(true)
+                .resizable(false)
+                .deletable(false)
+                .build();
+            let popup_vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+            popup_vbox.set_margin_start(16);
+            popup_vbox.set_margin_end(16);
+            popup_vbox.set_margin_top(16);
+            popup_vbox.set_margin_bottom(16);
+            let progress_bar = gtk4::ProgressBar::new();
+            progress_bar.set_show_text(true);
+            let progress_label = gtk4::Label::new(Some("Starting..."));
+            progress_label.set_halign(gtk4::Align::Start);
+            progress_label.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+            popup_vbox.append(&progress_bar);
+            popup_vbox.append(&progress_label);
+            progress_popup.set_child(Some(&popup_vbox));
+            progress_popup.present();
+
+            let data_dir = profiler_data_dir.clone();
+            let (tx, rx) = async_channel::bounded::<String>(64);
+            let (ptx, prx) = async_channel::bounded::<String>(64);
+
+            std::thread::spawn(move || {
+                let log = |msg: &str| {
+                    let _ = tx.send_blocking(msg.to_string());
+                };
+                let progress = |current: u32, total: u32, action: &str| {
+                    let _ = ptx.send_blocking(format!("{}/{}/{}", current, total, action));
+                };
+                match crate::trainer::bar_cnn::prepare_profiler_dataset(&data_dir, val_ratio, &log, &progress) {
+                    Ok(()) => {
+                        let _ = tx.send_blocking("Dataset preparation complete!".to_string());
+                        let _ = tx.send_blocking("__DONE_OK__".to_string());
+                    }
+                    Err(e) => {
+                        let _ = tx.send_blocking(format!("Error: {}", e));
+                        let _ = tx.send_blocking("__DONE_ERR__".to_string());
+                    }
+                }
+            });
+
+            // Poll with glib timeout
+            let buffer = buffer.clone();
+            let text_view = text_view.clone();
+            let btn = btn.clone();
+            glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
+                // Update progress popup
+                while let Ok(pmsg) = prx.try_recv() {
+                    let parts: Vec<&str> = pmsg.splitn(3, '/').collect();
+                    if parts.len() == 3 {
+                        if let (Ok(current), Ok(total)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) {
+                            if total > 0 {
+                                progress_bar.set_fraction(current as f64 / total as f64);
+                                progress_bar.set_text(Some(&format!("{}/{}", current, total)));
+                            }
+                            progress_label.set_text(parts[2]);
+                        }
+                    }
+                }
+
+                while let Ok(msg) = rx.try_recv() {
+                    if msg.starts_with("__DONE_") {
+                        btn.set_sensitive(true);
+                        progress_popup.close();
+                        return glib::ControlFlow::Break;
+                    }
+                    if msg.trim().is_empty() {
+                        continue;
+                    }
+                    insert_ansi(&buffer, &format!("> {}\n", msg));
+                    let mark = buffer.create_mark(None, &buffer.end_iter(), false);
+                    text_view.scroll_mark_onscreen(&mark);
+                    buffer.delete_mark(&mark);
+                }
+                glib::ControlFlow::Continue
+            });
+        });
+    }
+
+    // Train Model button
+    {
+        let profiler_data_dir = profiler_data_dir.to_path_buf();
+        let training_stop_flag = Rc::clone(&training_stop_flag);
+        let buffer = buffer.clone();
+        let text_view = text_view.clone();
+        let dialog_ref = dialog.clone();
+        let plot_metrics_for_train = Rc::clone(&plot_metrics);
+        let plot_area_for_train = plot_area.clone();
+        train_btn.connect_clicked(move |btn| {
+            let frames_dir = profiler_data_dir.join("frames");
+            let labels_dir = profiler_data_dir.join("labels");
+            let train_frames = frames_dir.join("train");
+            let train_labels = labels_dir.join("train");
+            let val_frames = frames_dir.join("val");
+            let val_labels = labels_dir.join("val");
+
+            // Check that prepared dirs exist
+            if !train_frames.exists() || !val_frames.exists() {
+                let mut end = buffer.end_iter();
+                buffer.insert(&mut end, "> Error: train/val dirs not found. Run 'Prepare Dataset' first.\n");
+                return;
+            }
+
+            // Count labeled frames from prepared dirs
+            let train_count = crate::trainer::bar_cnn::count_labeled_frames(&train_labels);
+            let val_count = crate::trainer::bar_cnn::count_labeled_frames(&val_labels);
+            if train_count == 0 {
+                let mut end = buffer.end_iter();
+                buffer.insert(&mut end, "> Error: no fully-labeled frames in labels/train/.\n");
+                return;
+            }
+
+            // Probe available CUDA devices
+            let mut gpu_info: Vec<(usize, String)> = Vec::new();
+            for i in 0..8 {
+                if candle_core::Device::new_cuda(i).is_ok() {
+                    gpu_info.push((i, format!("CUDA:{}", i)));
+                }
+            }
+
+            // Build confirmation dialog
+            let confirm = gtk4::Window::builder()
+                .title("Confirm Training")
+                .transient_for(&dialog_ref)
+                .modal(true)
+                .default_width(420)
+                .resizable(false)
+                .build();
+
+            let cvbox = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+            cvbox.set_margin_top(16);
+            cvbox.set_margin_bottom(16);
+            cvbox.set_margin_start(16);
+            cvbox.set_margin_end(16);
+
+            let stats_text = format!(
+                "Start bar CNN training?\n\n  Train: {} labeled frames\n  Val: {} labeled frames\n\nThis trains a small CNN to predict bar_top, bar_bottom, and fish positions.",
+                train_count, val_count,
+            );
+            let label = gtk4::Label::new(Some(&stats_text));
+            label.set_wrap(true);
+            label.set_xalign(0.0);
+            cvbox.append(&label);
+
+            // Load saved training params
+            let saved_cfg = annotator_state.borrow().annotator_config.clone();
+
+            // Epochs spinner
+            let epochs_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            epochs_box.set_margin_top(8);
+            let epochs_label = gtk4::Label::new(Some("Max epochs:"));
+            let epochs_spin = gtk4::SpinButton::with_range(50.0, 2000.0, 50.0);
+            epochs_spin.set_value(saved_cfg.profiler_epochs as f64);
+            epochs_spin.set_digits(0);
+            epochs_box.append(&epochs_label);
+            epochs_box.append(&epochs_spin);
+            cvbox.append(&epochs_box);
+
+            // Learning rate spinner
+            let lr_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            lr_box.set_margin_top(4);
+            let lr_label = gtk4::Label::new(Some("Learning rate:"));
+            let lr_spin = gtk4::SpinButton::with_range(0.0001, 0.01, 0.0001);
+            lr_spin.set_value(saved_cfg.profiler_learning_rate);
+            lr_spin.set_digits(4);
+            lr_box.append(&lr_label);
+            lr_box.append(&lr_spin);
+            cvbox.append(&lr_box);
+
+            // Batch size spinner
+            let bs_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            bs_box.set_margin_top(4);
+            let bs_label = gtk4::Label::new(Some("Batch size:"));
+            let bs_spin = gtk4::SpinButton::with_range(8.0, 256.0, 8.0);
+            bs_spin.set_value(saved_cfg.profiler_batch_size as f64);
+            bs_spin.set_digits(0);
+            bs_box.append(&bs_label);
+            bs_box.append(&bs_spin);
+            cvbox.append(&bs_box);
+
+            // Val split spinner (used by Prepare Dataset)
+            let val_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            val_box.set_margin_top(4);
+            let val_label = gtk4::Label::new(Some("Validation split:"));
+            let val_spin = gtk4::SpinButton::with_range(0.05, 0.50, 0.05);
+            val_spin.set_value(saved_cfg.profiler_val_split);
+            val_spin.set_digits(2);
+            val_box.append(&val_label);
+            val_box.append(&val_spin);
+            cvbox.append(&val_box);
+
+            // Patience spinner (early stopping)
+            let pat_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            pat_box.set_margin_top(4);
+            let pat_label = gtk4::Label::new(Some("Patience (early stop):"));
+            let pat_spin = gtk4::SpinButton::with_range(0.0, 500.0, 5.0);
+            pat_spin.set_value(saved_cfg.profiler_patience as f64);
+            pat_spin.set_digits(0);
+            pat_box.append(&pat_label);
+            pat_box.append(&pat_spin);
+            cvbox.append(&pat_box);
+
+            // GPU selection
+            let gpu_checks: Vec<(usize, gtk4::CheckButton)> = if gpu_info.is_empty() {
+                let no_gpu = gtk4::Label::new(Some("No CUDA devices detected (will use CPU)"));
+                no_gpu.set_xalign(0.0);
+                no_gpu.set_margin_top(4);
+                cvbox.append(&no_gpu);
+                Vec::new()
+            } else {
+                let gpu_label = gtk4::Label::new(Some("Device:"));
+                gpu_label.set_xalign(0.0);
+                gpu_label.set_margin_top(4);
+                cvbox.append(&gpu_label);
+                // Only single GPU selection for candle (radio-button style)
+                let mut checks = Vec::new();
+                let mut first_check: Option<gtk4::CheckButton> = None;
+                for (id, name) in &gpu_info {
+                    let check = gtk4::CheckButton::with_label(name);
+                    if let Some(ref first) = first_check {
+                        check.set_group(Some(first));
+                    } else {
+                        check.set_active(true);
+                        first_check = Some(check.clone());
+                    }
+                    cvbox.append(&check);
+                    checks.push((*id, check));
+                }
+                checks
+            };
+
+            // Buttons
+            let cbtn_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            cbtn_box.set_halign(gtk4::Align::End);
+            cbtn_box.set_margin_top(8);
+            let cancel_btn = gtk4::Button::with_label("Cancel");
+            let start_btn = gtk4::Button::with_label("Start Training");
+            cbtn_box.append(&cancel_btn);
+            cbtn_box.append(&start_btn);
+            cvbox.append(&cbtn_box);
+
+            confirm.set_child(Some(&cvbox));
+
+            // Cancel button
+            {
+                let confirm_ref = confirm.clone();
+                cancel_btn.connect_clicked(move |_| confirm_ref.close());
+            }
+
+            // Start Training button
+            let btn = btn.clone();
+            let buffer = buffer.clone();
+            let text_view = text_view.clone();
+            let train_frames = train_frames.clone();
+            let train_labels = train_labels.clone();
+            let val_frames = val_frames.clone();
+            let val_labels = val_labels.clone();
+            let confirm_ref = confirm.clone();
+            let dialog_for_result = dialog_ref.clone();
+            let plot_metrics_for_start = Rc::clone(&plot_metrics_for_train);
+            let plot_area_for_start = plot_area_for_train.clone();
+            let training_stop_flag = Rc::clone(&training_stop_flag);
+            let annotator_state_for_start = Rc::clone(&annotator_state);
+            start_btn.connect_clicked(move |_| {
+                let epochs = epochs_spin.value() as u32;
+                let lr = lr_spin.value();
+                let batch_size = bs_spin.value() as usize;
+                let val_split = val_spin.value();
+                let patience = pat_spin.value() as u32;
+
+                // Save training params to config
+                {
+                    let mut st = annotator_state_for_start.borrow_mut();
+                    st.annotator_config.profiler_epochs = epochs;
+                    st.annotator_config.profiler_learning_rate = lr;
+                    st.annotator_config.profiler_batch_size = batch_size as u32;
+                    st.annotator_config.profiler_val_split = val_split;
+                    st.annotator_config.profiler_patience = patience;
+                    st.save_annotator_config();
+                }
+
+                // Determine device
+                let cuda_id = gpu_checks.iter()
+                    .find(|(_, check)| check.is_active())
+                    .map(|(id, _)| *id);
+
+                confirm_ref.close();
+                btn.set_sensitive(false);
+                {
+                    let mut end = buffer.end_iter();
+                    buffer.insert(&mut end, &format!(
+                        "> Starting bar CNN training (epochs={}, lr={}, batch={}, patience={}, device={})...\n",
+                        epochs, lr, batch_size, patience,
+                        cuda_id.map_or("cpu".to_string(), |id| format!("cuda:{}", id)),
+                    ));
+                }
+
+                let (tx, rx) = async_channel::bounded::<crate::trainer::bar_cnn::CnnTrainingMsg>(256);
+
+                // Create stop flag for this training run
+                let stop = Arc::new(AtomicBool::new(false));
+                *training_stop_flag.borrow_mut() = Some(Arc::clone(&stop));
+
+                let train_frames = train_frames.clone();
+                let train_labels = train_labels.clone();
+                let val_frames = val_frames.clone();
+                let val_labels = val_labels.clone();
+                std::thread::spawn(move || {
+                    let device = cuda_id
+                        .and_then(|id| candle_core::Device::new_cuda(id).ok())
+                        .unwrap_or(candle_core::Device::Cpu);
+
+                    let config = crate::trainer::bar_cnn::TrainConfig {
+                        epochs,
+                        learning_rate: lr,
+                        batch_size,
+                        patience,
+                    };
+                    crate::trainer::bar_cnn::train(config, &train_frames, &train_labels, &val_frames, &val_labels, device, &tx, stop);
+                });
+
+                // Poll training messages
+                let plot_metrics = Rc::clone(&plot_metrics_for_start);
+                let plot_area = plot_area_for_start.clone();
+                let dialog_for_popup = dialog_for_result.clone();
+                let btn_done = btn.clone();
+                let buffer_poll = buffer.clone();
+                let text_view_poll = text_view.clone();
+                glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
+                    while let Ok(msg) = rx.try_recv() {
+                        match msg {
+                            crate::trainer::bar_cnn::CnnTrainingMsg::Log(text) => {
+                                insert_ansi(&buffer_poll, &format!("> {}\n", text));
+                                let mark = buffer_poll.create_mark(None, &buffer_poll.end_iter(), false);
+                                text_view_poll.scroll_mark_onscreen(&mark);
+                                buffer_poll.delete_mark(&mark);
+                            }
+                            crate::trainer::bar_cnn::CnnTrainingMsg::Epoch {
+                                epoch, train_loss, val_loss,
+                                mae_bar_top, mae_bar_bottom, mae_fish,
+                            } => {
+                                let mut m = plot_metrics.borrow_mut();
+                                m.epochs.push(epoch as f64);
+                                m.columns.entry("train_loss".to_string()).or_default().push(train_loss);
+                                m.columns.entry("val_loss".to_string()).or_default().push(val_loss);
+                                m.columns.entry("mae_bar_top".to_string()).or_default().push(mae_bar_top);
+                                m.columns.entry("mae_bar_bottom".to_string()).or_default().push(mae_bar_bottom);
+                                m.columns.entry("mae_fish".to_string()).or_default().push(mae_fish);
+                                plot_area.queue_draw();
+                            }
+                            crate::trainer::bar_cnn::CnnTrainingMsg::Complete {
+                                success, epochs_completed, best_val_loss,
+                                training_time_secs, final_mae, model_path,
+                            } => {
+                                btn_done.set_sensitive(true);
+
+                                // Build summary
+                                let (title, body) = if success {
+                                    let mins = (training_time_secs / 60.0).floor() as u32;
+                                    let secs = (training_time_secs % 60.0).round() as u32;
+                                    let body = format!(
+                                        "Epochs: {}\n\
+                                         Training time: {}m {}s\n\n\
+                                         Best val loss: {:.6}\n\n\
+                                         Final MAE:\n  \
+                                         bar_top:    {:.4}\n  \
+                                         bar_bottom: {:.4}\n  \
+                                         fish:       {:.4}\n\n\
+                                         Model saved: {}",
+                                        epochs_completed, mins, secs,
+                                        best_val_loss,
+                                        final_mae[0], final_mae[1], final_mae[2],
+                                        model_path,
+                                    );
+                                    ("Training Complete", body)
+                                } else {
+                                    ("Training Failed", "Training did not complete successfully.".to_string())
+                                };
+
+                                // Desktop notification
+                                let notif_body = body.replace('\n', " | ");
+                                let _ = std::process::Command::new("notify-send")
+                                    .args(["--app-name=idlefishing", "--icon=dialog-information", title, &notif_body])
+                                    .spawn();
+
+                                // GTK popup
+                                #[allow(deprecated)]
+                                let popup = gtk4::MessageDialog::new(
+                                    Some(&dialog_for_popup),
+                                    gtk4::DialogFlags::MODAL | gtk4::DialogFlags::DESTROY_WITH_PARENT,
+                                    if success { gtk4::MessageType::Info } else { gtk4::MessageType::Error },
+                                    gtk4::ButtonsType::Ok,
+                                    &format!("{}\n\n{}", title, body),
+                                );
+                                #[allow(deprecated)]
+                                popup.connect_response(|dlg, _| dlg.close());
+                                popup.show();
+
+                                return glib::ControlFlow::Break;
+                            }
+                        }
+                    }
+                    glib::ControlFlow::Continue
+                });
+            });
+
+            confirm.show();
         });
     }
 
@@ -2954,8 +3977,14 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
 
     let state = Rc::new(RefCell::new(AnnotatorState::new(data_dir)));
 
-    // Load first image
-    state.borrow_mut().load_current();
+    // Load first image/frame for the active mode
+    {
+        let mut st = state.borrow_mut();
+        match st.training_mode {
+            TrainingMode::Profiler => st.profiler.load_current(),
+            _ => st.load_current(),
+        }
+    }
 
     // Main vertical box
     let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
@@ -2989,6 +4018,16 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
         drag_ctrl.connect_drag_begin(move |_gesture, wx, wy| {
             *drag_start.borrow_mut() = (wx, wy);
             let mut st = state.borrow_mut();
+            if st.training_mode == TrainingMode::Profiler {
+                // In profiler mode, left-click sets the active scalar
+                st.profiler.is_labeling = true;
+                let norm = profiler_cursor_to_norm(&st.profiler, &st, wx, wy, da.width() as f64, da.height() as f64);
+                if let Some(n) = norm {
+                    st.profiler.set_scalar(n);
+                }
+                da.queue_draw();
+                return;
+            }
             let widget_w = da.width() as f64;
             let widget_h = da.height() as f64;
             let (ix, iy) =
@@ -3010,6 +4049,19 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
         let drag_start = Rc::clone(&drag_start);
         drag_ctrl.connect_drag_update(move |_gesture, offset_x, offset_y| {
             let mut st = state.borrow_mut();
+            if st.training_mode == TrainingMode::Profiler {
+                if st.profiler.is_labeling {
+                    let (start_x, start_y) = *drag_start.borrow();
+                    let wy = start_y + offset_y;
+                    let wx = start_x + offset_x;
+                    let norm = profiler_cursor_to_norm(&st.profiler, &st, wx, wy, da.width() as f64, da.height() as f64);
+                    if let Some(n) = norm {
+                        st.profiler.set_scalar(n);
+                    }
+                    da.queue_draw();
+                }
+                return;
+            }
             let Some(mode) = st.dragging else { return };
             let (start_x, start_y) = *drag_start.borrow();
             let wx = start_x + offset_x;
@@ -3100,6 +4152,11 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
         let da = drawing_area.clone();
         drag_ctrl.connect_drag_end(move |_gesture, _offset_x, _offset_y| {
             let mut st = state.borrow_mut();
+            if st.training_mode == TrainingMode::Profiler {
+                st.profiler.is_labeling = false;
+                da.queue_draw();
+                return;
+            }
             if st.dragging.is_some() {
                 st.dragging = None;
                 da.queue_draw();
@@ -3117,6 +4174,48 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
         let da = drawing_area.clone();
         right_click_ctrl.connect_pressed(move |_gesture, _n_press, wx, wy| {
             let mut st = state.borrow_mut();
+            if st.training_mode == TrainingMode::Profiler {
+                // In profiler mode: right-click near a scalar line removes it
+                let widget_w = da.width() as f64;
+                let widget_h = da.height() as f64;
+                if let Some(norm) = profiler_cursor_to_norm(&st.profiler, &st, wx, wy, widget_w, widget_h) {
+                    if let Some(path) = st.profiler.current_frame().map(|p| p.to_path_buf()) {
+                        let grab_thresh = 0.02; // ~5 pixels at typical scale
+                        if let Some(label) = st.profiler.labels.get_mut(&path) {
+                            // Find the closest scalar line and remove it if within threshold
+                            let mut closest: Option<(ProfilerScalar, f32)> = None;
+                            if let Some(bt) = label.bar_top {
+                                let dist = (norm - bt).abs();
+                                if dist < grab_thresh {
+                                    closest = Some((ProfilerScalar::BarTop, dist));
+                                }
+                            }
+                            if let Some(bb) = label.bar_bottom {
+                                let dist = (norm - bb).abs();
+                                if dist < grab_thresh && closest.map_or(true, |(_, d)| dist < d) {
+                                    closest = Some((ProfilerScalar::BarBottom, dist));
+                                }
+                            }
+                            if let Some(f) = label.fish {
+                                let dist = (norm - f).abs();
+                                if dist < grab_thresh && closest.map_or(true, |(_, d)| dist < d) {
+                                    closest = Some((ProfilerScalar::Fish, dist));
+                                }
+                            }
+                            if let Some((scalar, _)) = closest {
+                                match scalar {
+                                    ProfilerScalar::BarTop => label.bar_top = None,
+                                    ProfilerScalar::BarBottom => label.bar_bottom = None,
+                                    ProfilerScalar::Fish => label.fish = None,
+                                }
+                                label.modified = true;
+                                da.queue_draw();
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             let widget_w = da.width() as f64;
             let widget_h = da.height() as f64;
             let (ix, iy) =
@@ -3175,8 +4274,15 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
     let cursor_ctrl = gtk4::EventControllerMotion::new();
     {
         let cursor_pos = Rc::clone(&cursor_pos);
+        let state = Rc::clone(&state);
+        let da = drawing_area.clone();
         cursor_ctrl.connect_motion(move |_ctrl, wx, wy| {
             *cursor_pos.borrow_mut() = (wx, wy);
+            let mut st = state.borrow_mut();
+            if st.training_mode == TrainingMode::Profiler {
+                st.profiler.cursor_y = wy;
+                da.queue_draw();
+            }
         });
     }
     drawing_area.add_controller(cursor_ctrl);
@@ -3204,15 +4310,13 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
 
     vbox.append(&drawing_area);
 
-    // --- Management toolbar ---
-    let toolbar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    // --- Single toolbar ---
+    let toolbar = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
     toolbar.set_margin_start(8);
     toolbar.set_margin_end(8);
     toolbar.set_margin_top(4);
     toolbar.set_margin_bottom(2);
 
-    let run_btn = gtk4::ToggleButton::with_label("Run");
-    run_btn.set_tooltip_text(Some("Start/stop the capture + vision + controller pipeline"));
     let overlay_btn = gtk4::ToggleButton::with_label("Overlay");
     overlay_btn.set_tooltip_text(Some("Show/hide the debug overlay window (requires Run)"));
     overlay_btn.set_sensitive(false); // Only available when Run is active
@@ -3223,19 +4327,190 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
     let close_app_btn = gtk4::Button::with_label("Quit");
     close_app_btn.set_tooltip_text(Some("Close the application"));
 
-    // CCW warning label (bright orange, centered)
+    // --- Run split button: ToggleButton + MenuButton (settings dropup) ---
+    let run_btn = gtk4::ToggleButton::with_label("Run");
+    run_btn.set_tooltip_text(Some("Start/stop the capture + vision + controller pipeline"));
+
+    let run_settings_btn = gtk4::MenuButton::new();
+    run_settings_btn.set_direction(gtk4::ArrowType::Up);
+    run_settings_btn.set_tooltip_text(Some("Pipeline settings"));
+    let settings_popover = gtk4::Popover::new();
+    settings_popover.set_position(gtk4::PositionType::Top);
+    let settings_pop_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    settings_pop_box.set_margin_start(4);
+    settings_pop_box.set_margin_end(4);
+    settings_pop_box.set_margin_top(4);
+    settings_pop_box.set_margin_bottom(4);
+
+    // Per-class confidence sliders
+    let cfg_for_sliders = crate::config::Config::load(PathBuf::from("config.toml")).unwrap_or_default();
+    let bite_initial = cfg_for_sliders.vision.bite_confidence
+        .unwrap_or(cfg_for_sliders.vision.detection_confidence);
+    let bar_initial = cfg_for_sliders.vision.bar_confidence
+        .unwrap_or(cfg_for_sliders.vision.detection_confidence);
+
+    // Bite confidence slider
+    let bite_label = gtk4::Label::new(Some("Bite"));
+    let bite_value_label = gtk4::Label::new(Some(&format!("{:.2}", bite_initial)));
+    let bite_scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.05, 1.0, 0.05);
+    bite_scale.set_value(bite_initial as f64);
+    bite_scale.set_size_request(150, -1);
+    let bite_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    bite_row.append(&bite_label);
+    bite_row.append(&bite_scale);
+    bite_row.append(&bite_value_label);
+    settings_pop_box.append(&bite_row);
+
+    // Bar confidence slider
+    let bar_label = gtk4::Label::new(Some("Bars"));
+    let bar_value_label = gtk4::Label::new(Some(&format!("{:.2}", bar_initial)));
+    let bar_scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.05, 1.0, 0.05);
+    bar_scale.set_value(bar_initial as f64);
+    bar_scale.set_size_request(150, -1);
+    let bar_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    bar_row.append(&bar_label);
+    bar_row.append(&bar_scale);
+    bar_row.append(&bar_value_label);
+    settings_pop_box.append(&bar_row);
+
+    // Overlay toggle
+    overlay_btn.set_tooltip_text(Some("Show/hide the debug overlay window (requires Run)"));
+    overlay_btn.set_sensitive(false);
+    settings_pop_box.append(&overlay_btn);
+
+    settings_popover.set_child(Some(&settings_pop_box));
+    run_settings_btn.set_popover(Some(&settings_popover));
+
+    let run_split = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    run_split.add_css_class("linked");
+    run_split.append(&run_btn);
+    run_split.append(&run_settings_btn);
+
+    // --- Training mode selector (Detector / Profiler / Agent) ---
+    let mode_menu_btn = gtk4::MenuButton::new();
+    mode_menu_btn.set_direction(gtk4::ArrowType::Up);
+    mode_menu_btn.set_label("Detector");
+    mode_menu_btn.set_tooltip_text(Some("Training mode: Detector, Profiler, or Agent"));
+    let mode_popover = gtk4::Popover::new();
+    mode_popover.set_position(gtk4::PositionType::Top);
+    let mode_pop_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    mode_pop_box.set_margin_start(4);
+    mode_pop_box.set_margin_end(4);
+    mode_pop_box.set_margin_top(4);
+    mode_pop_box.set_margin_bottom(4);
+    let mode_detector_btn = gtk4::Button::with_label("Detector");
+    mode_detector_btn.set_tooltip_text(Some("YOLO bounding-box annotation"));
+    let mode_profiler_btn = gtk4::Button::with_label("Profiler");
+    mode_profiler_btn.set_tooltip_text(Some("Bar analysis scalar labeling"));
+    let mode_agent_btn = gtk4::Button::with_label("Agent");
+    mode_agent_btn.set_tooltip_text(Some("Gameplay RL training (not yet implemented)"));
+    mode_agent_btn.set_sensitive(false);
+    mode_pop_box.append(&mode_detector_btn);
+    mode_pop_box.append(&mode_profiler_btn);
+    mode_pop_box.append(&mode_agent_btn);
+    mode_popover.set_child(Some(&mode_pop_box));
+    mode_menu_btn.set_popover(Some(&mode_popover));
+
+    // --- Scalar selector (Bar Top / Bar Bottom / Fish) — profiler only ---
+    let scalar_menu_btn = gtk4::MenuButton::new();
+    scalar_menu_btn.set_direction(gtk4::ArrowType::Up);
+    scalar_menu_btn.set_label("Fish");
+    scalar_menu_btn.set_tooltip_text(Some("Which scalar to place (1 / 2 / 3 keys)"));
+    scalar_menu_btn.set_visible(false); // hidden unless in Profiler mode
+    let scalar_popover = gtk4::Popover::new();
+    scalar_popover.set_position(gtk4::PositionType::Top);
+    let scalar_pop_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    scalar_pop_box.set_margin_start(4);
+    scalar_pop_box.set_margin_end(4);
+    scalar_pop_box.set_margin_top(4);
+    scalar_pop_box.set_margin_bottom(4);
+    let scalar_bartop_btn = gtk4::Button::with_label("1: Bar Top");
+    let scalar_barbottom_btn = gtk4::Button::with_label("2: Bar Bottom");
+    let scalar_fish_btn = gtk4::Button::with_label("3: Fish");
+    scalar_pop_box.append(&scalar_bartop_btn);
+    scalar_pop_box.append(&scalar_barbottom_btn);
+    scalar_pop_box.append(&scalar_fish_btn);
+    scalar_popover.set_child(Some(&scalar_pop_box));
+    scalar_menu_btn.set_popover(Some(&scalar_popover));
+
+    // --- Profiler collect toggle (replaces Collect dialog in profiler mode) ---
+    let profiler_collect_btn = gtk4::ToggleButton::with_label("Collect");
+    profiler_collect_btn.set_tooltip_text(Some("Toggle stream capture of 20x256 profile images"));
+    profiler_collect_btn.set_visible(false); // hidden unless in Profiler mode
+
+    // --- Navigation: status, ccw, filename (image dropup), prev, next ---
+    let status_label = gtk4::Label::new(Some(&state.borrow().status_text()));
     let ccw_label = gtk4::Label::new(None);
-    ccw_label.set_hexpand(true);
-    ccw_label.set_halign(gtk4::Align::Center);
     ccw_label.set_markup("<span foreground='#FF8C00' weight='bold'></span>");
 
-    toolbar.append(&run_btn);
-    toolbar.append(&overlay_btn);
+    let prev_btn = gtk4::Button::with_label("\u{2190} Prev");
+    let next_btn = gtk4::Button::with_label("Next \u{2192}");
+
+    // Filename as Image dropup MenuButton
+    let image_menu_btn = gtk4::MenuButton::new();
+    image_menu_btn.set_direction(gtk4::ArrowType::Up);
+    image_menu_btn.set_tooltip_text(Some("Image operations (Save, Clear, Delete)"));
+    {
+        let st = state.borrow();
+        if let Some(p) = st.current_image() {
+            image_menu_btn.set_label(
+                &p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy(),
+            );
+        } else {
+            image_menu_btn.set_label("(no image)");
+        }
+    }
+    let image_popover = gtk4::Popover::new();
+    image_popover.set_position(gtk4::PositionType::Top);
+    let image_pop_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    image_pop_box.set_margin_start(4);
+    image_pop_box.set_margin_end(4);
+    image_pop_box.set_margin_top(4);
+    image_pop_box.set_margin_bottom(4);
+    let save_btn = gtk4::Button::with_label("Save");
+    let clear_btn = gtk4::Button::with_label("Clear");
+    clear_btn.set_tooltip_text(Some("Remove all annotations from current image"));
+    let delete_img_btn = gtk4::Button::with_label("Delete Image");
+    delete_img_btn.set_tooltip_text(Some("Permanently delete this image and its labels (Shift+Delete)"));
+    image_pop_box.append(&save_btn);
+    image_pop_box.append(&clear_btn);
+    image_pop_box.append(&delete_img_btn);
+    image_popover.set_child(Some(&image_pop_box));
+    image_menu_btn.set_popover(Some(&image_popover));
+
+    // --- Assemble toolbar: left | center (expanding) | right ---
+    // Left group
+    toolbar.append(&run_split);
+    toolbar.append(&mode_menu_btn);
     toolbar.append(&collect_btn);
+    toolbar.append(&profiler_collect_btn);
+    toolbar.append(&scalar_menu_btn);
+
+    // Center group (expands to fill middle)
+    let center_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    center_box.set_hexpand(true);
+    center_box.set_halign(gtk4::Align::Center);
+    center_box.append(&status_label);
+    center_box.append(&ccw_label);
+    center_box.append(&image_menu_btn);
+    center_box.append(&prev_btn);
+    center_box.append(&next_btn);
+    toolbar.append(&center_box);
+
+    // Right group
     toolbar.append(&training_btn);
-    toolbar.append(&ccw_label);
     toolbar.append(&close_app_btn);
     vbox.append(&toolbar);
+
+    // Shared profiler capture flag + sender (accessible from pipeline thread)
+    let profiler_capture_flag: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let profiler_capture_tx: Arc<Mutex<Option<std::sync::mpsc::SyncSender<ProfilerCaptureFrame>>>> =
+        Arc::new(Mutex::new(None));
+    // Channel receiver (polled by glib timer when collect is active)
+    let profiler_capture_rx: Rc<RefCell<Option<std::sync::mpsc::Receiver<ProfilerCaptureFrame>>>> =
+        Rc::new(RefCell::new(None));
 
     // Shared state for the pipeline thread + overlay channel
     let pipeline_thread: Rc<RefCell<Option<std::thread::JoinHandle<()>>>> =
@@ -3248,6 +4523,14 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
     // The overlay window, created when Overlay is toggled on
     let overlay_window: Rc<RefCell<Option<gtk4::Window>>> =
         Rc::new(RefCell::new(None));
+    // Shared per-class confidence thresholds for runtime adjustment
+    let bite_conf_atomic: Rc<RefCell<Option<Arc<std::sync::atomic::AtomicU32>>>> =
+        Rc::new(RefCell::new(None));
+    let bar_conf_atomic: Rc<RefCell<Option<Arc<std::sync::atomic::AtomicU32>>>> =
+        Rc::new(RefCell::new(None));
+
+    // Suppress flag: prevents programmatic overlay toggle from saving to config.
+    let overlay_save_suppress: Rc<Cell<bool>> = Rc::new(Cell::new(false));
 
     // Run toggle: start/stop capture + vision + controller pipeline
     {
@@ -3256,6 +4539,15 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
         let overlay_rx_ref = Rc::clone(&overlay_rx);
         let overlay_btn = overlay_btn.clone();
         let overlay_window_ref = Rc::clone(&overlay_window);
+        let suppress = Rc::clone(&overlay_save_suppress);
+        let bite_conf_ref = Rc::clone(&bite_conf_atomic);
+        let bar_conf_ref = Rc::clone(&bar_conf_atomic);
+        let bite_scale_for_run = bite_scale.clone();
+        let bar_scale_for_run = bar_scale.clone();
+        let bite_value_label_for_run = bite_value_label.clone();
+        let bar_value_label_for_run = bar_value_label.clone();
+        let profiler_flag_for_run = profiler_capture_flag.clone();
+        let profiler_tx_for_run = profiler_capture_tx.clone();
         run_btn.connect_toggled(move |btn| {
             if btn.is_active() {
                 btn.set_label("Stop");
@@ -3266,6 +4558,39 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                 *overlay_rx_ref.borrow_mut() = Some(orx);
                 overlay_btn.set_sensitive(true);
 
+                // Fresh config read — sliders sync to whatever is on disk.
+                let config_for_conf = crate::config::Config::load(PathBuf::from("config.toml"))
+                    .unwrap_or_default();
+                let bite_val = config_for_conf.vision.bite_confidence
+                    .unwrap_or(config_for_conf.vision.detection_confidence);
+                let bar_val = config_for_conf.vision.bar_confidence
+                    .unwrap_or(config_for_conf.vision.detection_confidence);
+
+                // Update slider positions and labels to match loaded config.
+                bite_scale_for_run.set_value(bite_val as f64);
+                bite_value_label_for_run.set_text(&format!("{:.2}", bite_val));
+                bar_scale_for_run.set_value(bar_val as f64);
+                bar_value_label_for_run.set_text(&format!("{:.2}", bar_val));
+
+                // Restore overlay state from config (suppress save on programmatic toggle).
+                if config_for_conf.overlay.enabled {
+                    suppress.set(true);
+                    overlay_btn.set_active(true);
+                    suppress.set(false);
+                }
+
+                // Create shared per-class confidence atomics from config
+                let bite_atomic = Arc::new(std::sync::atomic::AtomicU32::new(
+                    bite_val.to_bits(),
+                ));
+                let bar_atomic = Arc::new(std::sync::atomic::AtomicU32::new(
+                    bar_val.to_bits(),
+                ));
+                *bite_conf_ref.borrow_mut() = Some(Arc::clone(&bite_atomic));
+                *bar_conf_ref.borrow_mut() = Some(Arc::clone(&bar_atomic));
+
+                let profiler_flag = profiler_flag_for_run.clone();
+                let profiler_tx = profiler_tx_for_run.clone();
                 let handle = std::thread::Builder::new()
                     .name("pipeline-bg".into())
                     .spawn(move || {
@@ -3277,8 +4602,7 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                             }
                         };
                         rt.block_on(async {
-                            let config = crate::config::Config::load(PathBuf::from("config.toml"))
-                                .unwrap_or_default();
+                            let config = config_for_conf;
                             let (_shutdown_watch_tx, shutdown_watch_rx) =
                                 tokio::sync::watch::channel(false);
 
@@ -3295,7 +4619,8 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                             });
 
                             if let Err(e) = crate::runtime::run_async(
-                                config, otx, shutdown_watch_rx,
+                                config, otx, shutdown_watch_rx, bite_atomic, bar_atomic,
+                                profiler_flag, profiler_tx,
                             ).await {
                                 tracing::error!("Pipeline error: {}", e);
                             }
@@ -3310,12 +4635,16 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                     *flag.lock().unwrap() = true;
                 }
                 let _ = pipeline_thread_ref.borrow_mut().take();
-                // Turn off overlay if it's on
+                // Turn off overlay if it's on (suppress save — don't overwrite user preference).
                 if overlay_btn.is_active() {
+                    suppress.set(true);
                     overlay_btn.set_active(false);
+                    suppress.set(false);
                 }
                 overlay_btn.set_sensitive(false);
                 *overlay_rx_ref.borrow_mut() = None;
+                *bite_conf_ref.borrow_mut() = None;
+                *bar_conf_ref.borrow_mut() = None;
                 // Close overlay window if open
                 if let Some(win) = overlay_window_ref.borrow_mut().take() {
                     win.close();
@@ -3329,7 +4658,18 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
         let overlay_rx_ref = Rc::clone(&overlay_rx);
         let overlay_window_ref = Rc::clone(&overlay_window);
         let app_window = window.clone();
+        let suppress = Rc::clone(&overlay_save_suppress);
         overlay_btn.connect_toggled(move |btn| {
+            // Persist overlay state to config (skip if programmatic toggle).
+            if !suppress.get() {
+                if let Ok(mut cfg) = crate::config::Config::load(PathBuf::from("config.toml")) {
+                    cfg.overlay.enabled = btn.is_active();
+                    if let Err(e) = cfg.save("config.toml") {
+                        tracing::warn!("Failed to save overlay state: {:#}", e);
+                    }
+                }
+            }
+
             if btn.is_active() {
                 btn.set_label("Hide Overlay");
                 let rx = match overlay_rx_ref.borrow().as_ref() {
@@ -3521,44 +4861,70 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
 
     // (Training + Collection dialog buttons are wired up after update_ui is defined below)
 
-    // --- Bottom bar ---
-    let bottom_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    bottom_bar.set_margin_start(8);
-    bottom_bar.set_margin_end(8);
-    bottom_bar.set_margin_top(4);
-    bottom_bar.set_margin_bottom(4);
+    // --- Slider handlers (wired after toolbar is assembled) ---
+    // Shared debounce timer: cancelled and reset on each slider change.
+    let config_save_timer: Rc<Cell<Option<glib::SourceId>>> = Rc::new(Cell::new(None));
 
-    let prev_btn = gtk4::Button::with_label("\u{2190} Prev");
-    let status_label = gtk4::Label::new(Some(&state.borrow().status_text()));
-    status_label.set_hexpand(true);
-    let next_btn = gtk4::Button::with_label("Next \u{2192}");
-    let clear_btn = gtk4::Button::with_label("Clear");
-    clear_btn.set_tooltip_text(Some("Remove all annotations from current image"));
-    let delete_img_btn = gtk4::Button::with_label("Delete Image");
-    delete_img_btn.set_tooltip_text(Some("Permanently delete this image and its labels (Shift+Delete)"));
-    let save_btn = gtk4::Button::with_label("Save");
-
-    // Filename label
-    let filename_label = gtk4::Label::new(None);
-    {
-        let st = state.borrow();
-        if let Some(p) = st.current_image() {
-            filename_label.set_text(
-                &p.file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy(),
+    // Helper: schedule a debounced config save with current slider values.
+    // Wrapped in Rc so both slider closures can share it.
+    let schedule_config_save: Rc<dyn Fn()> = {
+        let timer_ref = Rc::clone(&config_save_timer);
+        let bite_scale_ref = bite_scale.clone();
+        let bar_scale_ref = bar_scale.clone();
+        Rc::new(move || {
+            // Cancel any pending save.
+            if let Some(id) = timer_ref.take() {
+                id.remove();
+            }
+            let bite_val = bite_scale_ref.value() as f32;
+            let bar_val = bar_scale_ref.value() as f32;
+            let timer_ref2 = Rc::clone(&timer_ref);
+            let id = glib::timeout_add_local_once(
+                std::time::Duration::from_millis(500),
+                move || {
+                    timer_ref2.set(None);
+                    match crate::config::Config::load(PathBuf::from("config.toml")) {
+                        Ok(mut cfg) => {
+                            cfg.vision.bite_confidence = Some(bite_val);
+                            cfg.vision.bar_confidence = Some(bar_val);
+                            if let Err(e) = cfg.save("config.toml") {
+                                tracing::warn!("Failed to save config: {:#}", e);
+                            }
+                        }
+                        Err(e) => tracing::warn!("Failed to load config for save: {:#}", e),
+                    }
+                },
             );
-        }
-    }
+            timer_ref.set(Some(id));
+        })
+    };
 
-    bottom_bar.append(&prev_btn);
-    bottom_bar.append(&status_label);
-    bottom_bar.append(&filename_label);
-    bottom_bar.append(&next_btn);
-    bottom_bar.append(&clear_btn);
-    bottom_bar.append(&delete_img_btn);
-    bottom_bar.append(&save_btn);
-    vbox.append(&bottom_bar);
+    {
+        let atomic_ref = Rc::clone(&bite_conf_atomic);
+        let value_label = bite_value_label.clone();
+        let save = Rc::clone(&schedule_config_save);
+        bite_scale.connect_value_changed(move |scale| {
+            let val = scale.value() as f32;
+            value_label.set_text(&format!("{:.2}", val));
+            if let Some(ref atomic) = *atomic_ref.borrow() {
+                atomic.store(val.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            }
+            save();
+        });
+    }
+    {
+        let atomic_ref = Rc::clone(&bar_conf_atomic);
+        let value_label = bar_value_label.clone();
+        let save = Rc::clone(&schedule_config_save);
+        bar_scale.connect_value_changed(move |scale| {
+            let val = scale.value() as f32;
+            value_label.set_text(&format!("{:.2}", val));
+            if let Some(ref atomic) = *atomic_ref.borrow() {
+                atomic.store(val.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            }
+            save();
+        });
+    }
 
     // --- Button handlers ---
     // Quit button: just close the window — connect_close_request handles cleanup.
@@ -3573,40 +4939,309 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
         let state = Rc::clone(&state);
         let da = drawing_area.clone();
         let status_label = status_label.clone();
-        let filename_label = filename_label.clone();
+        let image_menu_btn = image_menu_btn.clone();
         let ccw_label = ccw_label.clone();
         move || {
             let st = state.borrow();
-            status_label.set_text(&st.status_text());
-            if let Some(p) = st.current_image() {
-                filename_label.set_text(
-                    &p.file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy(),
-                );
-            }
-            // Check current image annotations for CCW vertices
-            let ccw_count = st.annotations.iter()
-                .filter(|ann| !is_ccw(&ann.corners))
-                .count();
-            if ccw_count > 0 {
-                ccw_label.set_markup(&format!(
-                    "<span foreground='#FF8C00' weight='bold'>\u{26A0} {} non-CCW quad{}</span>",
-                    ccw_count,
-                    if ccw_count == 1 { "" } else { "s" },
-                ));
-            } else {
-                ccw_label.set_text("");
+            match st.training_mode {
+                TrainingMode::Detector => {
+                    status_label.set_text(&st.status_text());
+                    if let Some(p) = st.current_image() {
+                        image_menu_btn.set_label(
+                            &p.file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy(),
+                        );
+                    }
+                    // Check current image annotations for CCW vertices
+                    let ccw_count = st.annotations.iter()
+                        .filter(|ann| !is_ccw(&ann.corners))
+                        .count();
+                    if ccw_count > 0 {
+                        ccw_label.set_markup(&format!(
+                            "<span foreground='#FF8C00' weight='bold'>\u{26A0} {} non-CCW quad{}</span>",
+                            ccw_count,
+                            if ccw_count == 1 { "" } else { "s" },
+                        ));
+                    } else {
+                        ccw_label.set_text("");
+                    }
+                }
+                TrainingMode::Profiler => {
+                    status_label.set_text(&st.profiler.status_text());
+                    if let Some(p) = st.profiler.current_frame() {
+                        image_menu_btn.set_label(
+                            &p.file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy(),
+                        );
+                    } else {
+                        image_menu_btn.set_label("(no frames)");
+                    }
+                    ccw_label.set_text("");
+                }
+                TrainingMode::Agent => {}
             }
             da.queue_draw();
         }
     };
 
+    // --- Mode switching helper ---
+    let switch_mode = {
+        let state = Rc::clone(&state);
+        let update_ui = update_ui.clone();
+        let mode_menu_btn = mode_menu_btn.clone();
+        let scalar_menu_btn = scalar_menu_btn.clone();
+        let collect_btn = collect_btn.clone();
+        let profiler_collect_btn = profiler_collect_btn.clone();
+        let training_btn = training_btn.clone();
+        let da = drawing_area.clone();
+        move |mode: TrainingMode| {
+            {
+                let mut st = state.borrow_mut();
+                if st.training_mode == mode {
+                    return;
+                }
+                // Save pending work in current mode
+                match st.training_mode {
+                    TrainingMode::Detector => {
+                        if st.modified {
+                            st.save_current();
+                        }
+                    }
+                    TrainingMode::Profiler => {
+                        st.profiler.save_current();
+                    }
+                    TrainingMode::Agent => {}
+                }
+                st.training_mode = mode;
+                st.annotator_config.mode = match mode {
+                    TrainingMode::Detector => "detector",
+                    TrainingMode::Profiler => "profiler",
+                    TrainingMode::Agent => "agent",
+                }.to_string();
+                st.save_annotator_config();
+                // Load data for new mode
+                match mode {
+                    TrainingMode::Profiler => {
+                        st.profiler.load_current();
+                    }
+                    TrainingMode::Detector => {
+                        st.load_current();
+                    }
+                    TrainingMode::Agent => {}
+                }
+                // Reset zoom/pan on mode switch
+                st.zoom = 1.0;
+                st.pan_x = 0.0;
+                st.pan_y = 0.0;
+            }
+            // Update widget visibility
+            match mode {
+                TrainingMode::Detector => {
+                    mode_menu_btn.set_label("Detector");
+                    scalar_menu_btn.set_visible(false);
+                    collect_btn.set_visible(true);
+                    profiler_collect_btn.set_visible(false);
+                    training_btn.set_visible(true);
+                }
+                TrainingMode::Profiler => {
+                    mode_menu_btn.set_label("Profiler");
+                    scalar_menu_btn.set_visible(true);
+                    collect_btn.set_visible(false);
+                    profiler_collect_btn.set_visible(true);
+                    training_btn.set_visible(true);
+                }
+                TrainingMode::Agent => {
+                    mode_menu_btn.set_label("Agent");
+                    scalar_menu_btn.set_visible(false);
+                    collect_btn.set_visible(false);
+                    profiler_collect_btn.set_visible(false);
+                    training_btn.set_visible(false);
+                }
+            }
+            update_ui();
+            da.queue_draw();
+        }
+    };
+
+    // Wire mode selector buttons
+    {
+        let switch = switch_mode.clone();
+        let popover = mode_popover.clone();
+        mode_detector_btn.connect_clicked(move |_| {
+            popover.popdown();
+            switch(TrainingMode::Detector);
+        });
+    }
+    {
+        let switch = switch_mode.clone();
+        let popover = mode_popover.clone();
+        mode_profiler_btn.connect_clicked(move |_| {
+            popover.popdown();
+            switch(TrainingMode::Profiler);
+        });
+    }
+
+    // Apply initial mode UI state from persisted config
+    {
+        let st = state.borrow();
+        match st.training_mode {
+            TrainingMode::Detector => {
+                mode_menu_btn.set_label("Detector");
+            }
+            TrainingMode::Profiler => {
+                mode_menu_btn.set_label("Profiler");
+                scalar_menu_btn.set_visible(true);
+                scalar_menu_btn.set_label(st.profiler.active_scalar.label());
+                collect_btn.set_visible(false);
+                profiler_collect_btn.set_visible(true);
+            }
+            TrainingMode::Agent => {
+                mode_menu_btn.set_label("Agent");
+                collect_btn.set_visible(false);
+                training_btn.set_visible(false);
+            }
+        }
+    }
+    // Sync status label and image filename to the active mode
+    update_ui();
+
+    // --- Scalar selector handlers ---
+    {
+        let state = Rc::clone(&state);
+        let scalar_menu_btn = scalar_menu_btn.clone();
+        let popover = scalar_popover.clone();
+        scalar_bartop_btn.connect_clicked(move |_| {
+            popover.popdown();
+            let mut st = state.borrow_mut();
+            st.profiler.active_scalar = ProfilerScalar::BarTop;
+            st.annotator_config.profiler_active_scalar = "bar_top".to_string();
+            st.save_annotator_config();
+            drop(st);
+            scalar_menu_btn.set_label("Bar Top");
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let scalar_menu_btn = scalar_menu_btn.clone();
+        let popover = scalar_popover.clone();
+        scalar_barbottom_btn.connect_clicked(move |_| {
+            popover.popdown();
+            let mut st = state.borrow_mut();
+            st.profiler.active_scalar = ProfilerScalar::BarBottom;
+            st.annotator_config.profiler_active_scalar = "bar_bottom".to_string();
+            st.save_annotator_config();
+            drop(st);
+            scalar_menu_btn.set_label("Bar Bottom");
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let scalar_menu_btn = scalar_menu_btn.clone();
+        let popover = scalar_popover.clone();
+        scalar_fish_btn.connect_clicked(move |_| {
+            popover.popdown();
+            let mut st = state.borrow_mut();
+            st.profiler.active_scalar = ProfilerScalar::Fish;
+            st.annotator_config.profiler_active_scalar = "fish".to_string();
+            st.save_annotator_config();
+            drop(st);
+            scalar_menu_btn.set_label("Fish");
+        });
+    }
+
+    // --- Profiler collect toggle ---
+    {
+        let state = Rc::clone(&state);
+        let update_ui = update_ui.clone();
+        let capture_flag = profiler_capture_flag.clone();
+        let capture_tx = profiler_capture_tx.clone();
+        let capture_rx_ref = Rc::clone(&profiler_capture_rx);
+        profiler_collect_btn.connect_toggled(move |btn| {
+            if btn.is_active() {
+                btn.set_label("Stop Collect");
+                // Create channel for receiving captured frames (bounded to limit memory)
+                let (tx, rx) = std::sync::mpsc::sync_channel::<ProfilerCaptureFrame>(16);
+                *capture_tx.lock().unwrap() = Some(tx);
+                *capture_rx_ref.borrow_mut() = Some(rx);
+                // Set the flag so the runtime starts capturing
+                capture_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+
+                // Poll for received frames and write them to disk
+                let state_ref = Rc::clone(&state);
+                let update_ref = update_ui.clone();
+                let capture_rx_poll = Rc::clone(&capture_rx_ref);
+                let flag_poll = Arc::clone(&capture_flag);
+                glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+                    if !flag_poll.load(std::sync::atomic::Ordering::Relaxed) {
+                        return glib::ControlFlow::Break;
+                    }
+                    let rx_opt = capture_rx_poll.borrow();
+                    let rx = match rx_opt.as_ref() {
+                        Some(rx) => rx,
+                        None => return glib::ControlFlow::Break,
+                    };
+                    let mut got_frames = false;
+                    while let Ok(frame) = rx.try_recv() {
+                        // Write the profile image and initial label
+                        let mut st = state_ref.borrow_mut();
+                        let frames_dir = st.profiler.data_dir.join("frames");
+                        let _ = std::fs::create_dir_all(&frames_dir);
+                        let seq = next_profiler_seq(&frames_dir);
+                        let filename = format!("ba_{:06}.png", seq);
+                        let path = frames_dir.join(&filename);
+                        if let Err(e) = frame.image.save(&path) {
+                            tracing::warn!("Failed to save profile frame: {}", e);
+                            continue;
+                        }
+                        // Write initial label with classical scalar detections
+                        let label = ProfilerLabel {
+                            bar_top: frame.detected_bar_top,
+                            bar_bottom: frame.detected_bar_bottom,
+                            fish: frame.detected_fish,
+                            modified: false,
+                        };
+                        save_profiler_label(&st.profiler.data_dir, &path, &label);
+                        st.profiler.frames.push(path.clone());
+                        st.profiler.labels.insert(path, label);
+                        got_frames = true;
+                    }
+                    if got_frames {
+                        // Navigate to latest frame
+                        let mut st = state_ref.borrow_mut();
+                        let last = st.profiler.frames.len().saturating_sub(1);
+                        st.profiler.current_index = last;
+                        st.profiler.load_current();
+                        drop(st);
+                        update_ref();
+                    }
+                    glib::ControlFlow::Continue
+                });
+            } else {
+                btn.set_label("Collect");
+                // Clear capture flag and channel
+                capture_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+                *capture_tx.lock().unwrap() = None;
+                *capture_rx_ref.borrow_mut() = None;
+                // Refresh frame list
+                state.borrow_mut().profiler.refresh_frames();
+                update_ui();
+            }
+        });
+    }
+
     {
         let state = Rc::clone(&state);
         let update_ui = update_ui.clone();
         prev_btn.connect_clicked(move |_| {
-            state.borrow_mut().navigate(-1);
+            let mut st = state.borrow_mut();
+            match st.training_mode {
+                TrainingMode::Detector => st.navigate(-1),
+                TrainingMode::Profiler => st.profiler.navigate(-1),
+                TrainingMode::Agent => {}
+            }
+            drop(st);
             update_ui();
         });
     }
@@ -3615,7 +5250,13 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
         let state = Rc::clone(&state);
         let update_ui = update_ui.clone();
         next_btn.connect_clicked(move |_| {
-            state.borrow_mut().navigate(1);
+            let mut st = state.borrow_mut();
+            match st.training_mode {
+                TrainingMode::Detector => st.navigate(1),
+                TrainingMode::Profiler => st.profiler.navigate(1),
+                TrainingMode::Agent => {}
+            }
+            drop(st);
             update_ui();
         });
     }
@@ -3623,7 +5264,9 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
     {
         let state = Rc::clone(&state);
         let update_ui = update_ui.clone();
+        let popover = image_popover.clone();
         clear_btn.connect_clicked(move |_| {
+            popover.popdown();
             let mut st = state.borrow_mut();
             st.annotations.clear();
             st.modified = true;
@@ -3636,7 +5279,9 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
         let state = Rc::clone(&state);
         let update_ui = update_ui.clone();
         let window_ref = window.clone();
+        let popover = image_popover.clone();
         delete_img_btn.connect_clicked(move |_| {
+            popover.popdown();
             let filename = state.borrow().current_image()
                 .and_then(|p| p.file_name())
                 .map(|f| f.to_string_lossy().to_string())
@@ -3670,7 +5315,9 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
     {
         let state = Rc::clone(&state);
         let update_ui = update_ui.clone();
+        let popover = image_popover.clone();
         save_btn.connect_clicked(move |_| {
+            popover.popdown();
             state.borrow_mut().save_current();
             update_ui();
         });
@@ -3680,10 +5327,20 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
     {
         let window_ref = window.clone();
         let data_dir = state.borrow().data_dir.clone();
+        let profiler_data_dir = state.borrow().profiler.data_dir.clone();
         let state = Rc::clone(&state);
         let update_ui = update_ui.clone();
         training_btn.connect_clicked(move |_| {
-            open_training_dialog(&window_ref, &data_dir, Rc::clone(&state), update_ui.clone());
+            let mode = state.borrow().training_mode;
+            match mode {
+                TrainingMode::Detector => {
+                    open_training_dialog(&window_ref, &data_dir, Rc::clone(&state), update_ui.clone());
+                }
+                TrainingMode::Profiler => {
+                    open_profiler_training_dialog(&window_ref, &profiler_data_dir, Rc::clone(&state));
+                }
+                TrainingMode::Agent => {}
+            }
         });
     }
 
@@ -3704,52 +5361,120 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
         let state = Rc::clone(&state);
         let update_ui = update_ui.clone();
         let da = drawing_area.clone();
+        let scalar_menu_btn = scalar_menu_btn.clone();
         key_ctrl.connect_key_pressed(move |_ctrl, key, _code, modifiers| {
             use gtk4::gdk::Key as GdkKey;
             use gtk4::gdk::ModifierType;
 
+            let mode = state.borrow().training_mode;
+
+            // --- Profiler-only keys ---
+            if mode == TrainingMode::Profiler {
+                match key {
+                    k if k == GdkKey::_1 => {
+                        let mut st = state.borrow_mut();
+                        st.profiler.active_scalar = ProfilerScalar::BarTop;
+                        st.annotator_config.profiler_active_scalar = "bar_top".to_string();
+                        st.save_annotator_config();
+                        drop(st);
+                        scalar_menu_btn.set_label("Bar Top");
+                        da.queue_draw();
+                        return glib::Propagation::Stop;
+                    }
+                    k if k == GdkKey::_2 => {
+                        let mut st = state.borrow_mut();
+                        st.profiler.active_scalar = ProfilerScalar::BarBottom;
+                        st.annotator_config.profiler_active_scalar = "bar_bottom".to_string();
+                        st.save_annotator_config();
+                        drop(st);
+                        scalar_menu_btn.set_label("Bar Bottom");
+                        da.queue_draw();
+                        return glib::Propagation::Stop;
+                    }
+                    k if k == GdkKey::_3 => {
+                        let mut st = state.borrow_mut();
+                        st.profiler.active_scalar = ProfilerScalar::Fish;
+                        st.annotator_config.profiler_active_scalar = "fish".to_string();
+                        st.save_annotator_config();
+                        drop(st);
+                        scalar_menu_btn.set_label("Fish");
+                        da.queue_draw();
+                        return glib::Propagation::Stop;
+                    }
+                    k if k == GdkKey::o || k == GdkKey::O => {
+                        let mut st = state.borrow_mut();
+                        st.profiler.show_onion = !st.profiler.show_onion;
+                        st.annotator_config.profiler_show_onion = st.profiler.show_onion;
+                        st.save_annotator_config();
+                        drop(st);
+                        da.queue_draw();
+                        return glib::Propagation::Stop;
+                    }
+                    _ => {}
+                }
+            }
+
             match key {
                 k if k == GdkKey::Left => {
-                    state.borrow_mut().navigate(-1);
+                    let mut st = state.borrow_mut();
+                    match st.training_mode {
+                        TrainingMode::Detector => st.navigate(-1),
+                        TrainingMode::Profiler => st.profiler.navigate(-1),
+                        TrainingMode::Agent => {}
+                    }
+                    drop(st);
                     update_ui();
                     glib::Propagation::Stop
                 }
                 k if k == GdkKey::Right => {
-                    state.borrow_mut().navigate(1);
+                    let mut st = state.borrow_mut();
+                    match st.training_mode {
+                        TrainingMode::Detector => st.navigate(1),
+                        TrainingMode::Profiler => st.profiler.navigate(1),
+                        TrainingMode::Agent => {}
+                    }
+                    drop(st);
                     update_ui();
                     glib::Propagation::Stop
                 }
                 k if k == GdkKey::s && modifiers.contains(ModifierType::CONTROL_MASK) => {
-                    state.borrow_mut().save_current();
+                    let mut st = state.borrow_mut();
+                    match st.training_mode {
+                        TrainingMode::Detector => st.save_current(),
+                        TrainingMode::Profiler => st.profiler.save_current(),
+                        TrainingMode::Agent => {}
+                    }
+                    drop(st);
                     update_ui();
                     glib::Propagation::Stop
                 }
                 k if k == GdkKey::c && modifiers.contains(ModifierType::CONTROL_MASK) => {
-                    // Copy current annotations to in-memory clipboard
-                    let st = state.borrow();
-                    let copied = st.annotations.clone();
-                    let count = copied.len();
-                    drop(st);
-                    state.borrow_mut().clipboard = copied;
-                    tracing::info!("Copied {} annotation(s) to clipboard", count);
+                    if mode == TrainingMode::Detector {
+                        let st = state.borrow();
+                        let copied = st.annotations.clone();
+                        let count = copied.len();
+                        drop(st);
+                        state.borrow_mut().clipboard = copied;
+                        tracing::info!("Copied {} annotation(s) to clipboard", count);
+                    }
                     glib::Propagation::Stop
                 }
                 k if k == GdkKey::v && modifiers.contains(ModifierType::CONTROL_MASK) => {
-                    // Paste clipboard annotations onto current image (append)
-                    let clipboard = state.borrow().clipboard.clone();
-                    if !clipboard.is_empty() {
-                        let mut st = state.borrow_mut();
-                        st.annotations.extend(clipboard.iter().cloned());
-                        st.modified = true;
-                        let count = clipboard.len();
-                        drop(st);
-                        tracing::info!("Pasted {} annotation(s) from clipboard", count);
-                        update_ui();
+                    if mode == TrainingMode::Detector {
+                        let clipboard = state.borrow().clipboard.clone();
+                        if !clipboard.is_empty() {
+                            let mut st = state.borrow_mut();
+                            st.annotations.extend(clipboard.iter().cloned());
+                            st.modified = true;
+                            let count = clipboard.len();
+                            drop(st);
+                            tracing::info!("Pasted {} annotation(s) from clipboard", count);
+                            update_ui();
+                        }
                     }
                     glib::Propagation::Stop
                 }
                 k if k == GdkKey::q && modifiers.contains(ModifierType::CONTROL_MASK) => {
-                    // Close via the window which triggers connect_close_request
                     if let Some(w) = _ctrl.widget() {
                         if let Some(root) = w.root() {
                             if let Some(win) = root.downcast_ref::<gtk4::Window>() {
@@ -3760,7 +5485,6 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                     glib::Propagation::Stop
                 }
                 k if k == GdkKey::r => {
-                    // Reset zoom and pan
                     let mut st = state.borrow_mut();
                     st.zoom = 1.0;
                     st.pan_x = 0.0;
@@ -3770,61 +5494,124 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                     glib::Propagation::Stop
                 }
                 k if k == GdkKey::n => {
-                    // Add new box at center of current view
-                    let mut st = state.borrow_mut();
-                    let widget_w = da.width() as f64;
-                    let widget_h = da.height() as f64;
-                    let (cx, cy) = st.widget_to_image(
-                        widget_w / 2.0, widget_h / 2.0, widget_w, widget_h,
-                    );
-                    let cix = cx.clamp(0.0, st.img_width as f64);
-                    let ciy = cy.clamp(0.0, st.img_height as f64);
-                    st.add_box_at(cix, ciy, widget_w, widget_h);
-                    drop(st);
-                    update_ui();
+                    if mode == TrainingMode::Detector {
+                        let mut st = state.borrow_mut();
+                        let widget_w = da.width() as f64;
+                        let widget_h = da.height() as f64;
+                        let (cx, cy) = st.widget_to_image(
+                            widget_w / 2.0, widget_h / 2.0, widget_w, widget_h,
+                        );
+                        let cix = cx.clamp(0.0, st.img_width as f64);
+                        let ciy = cy.clamp(0.0, st.img_height as f64);
+                        st.add_box_at(cix, ciy, widget_w, widget_h);
+                        drop(st);
+                        update_ui();
+                    }
                     glib::Propagation::Stop
                 }
                 k if k == GdkKey::Delete && modifiers.contains(ModifierType::SHIFT_MASK) => {
-                    // Shift+Delete: permanently delete image and labels
-                    state.borrow_mut().delete_current();
-                    update_ui();
+                    match mode {
+                        TrainingMode::Detector => {
+                            state.borrow_mut().delete_current();
+                            update_ui();
+                        }
+                        TrainingMode::Profiler => {
+                            state.borrow_mut().profiler.delete_current_frame();
+                            update_ui();
+                        }
+                        TrainingMode::Agent => {}
+                    }
                     glib::Propagation::Stop
                 }
                 k if k == GdkKey::Delete || k == GdkKey::BackSpace => {
-                    // Delete all annotations on current image
-                    let mut st = state.borrow_mut();
-                    if !st.annotations.is_empty() {
-                        st.annotations.clear();
-                        st.modified = true;
+                    if mode == TrainingMode::Detector {
+                        let mut st = state.borrow_mut();
+                        if !st.annotations.is_empty() {
+                            st.annotations.clear();
+                            st.modified = true;
+                            drop(st);
+                            update_ui();
+                        }
+                    } else if mode == TrainingMode::Profiler {
+                        // Clear active scalar on current profiler frame
+                        let mut st = state.borrow_mut();
+                        let scalar = st.profiler.active_scalar;
+                        if let Some(path) = st.profiler.current_frame().map(|p| p.to_path_buf()) {
+                            if let Some(label) = st.profiler.labels.get_mut(&path) {
+                                match scalar {
+                                    ProfilerScalar::BarTop => label.bar_top = None,
+                                    ProfilerScalar::BarBottom => label.bar_bottom = None,
+                                    ProfilerScalar::Fish => label.fish = None,
+                                }
+                                label.modified = true;
+                            }
+                        }
                         drop(st);
                         update_ui();
                     }
                     glib::Propagation::Stop
                 }
                 k if k == GdkKey::Home => {
-                    state.borrow_mut().navigate_to(0);
+                    let mut st = state.borrow_mut();
+                    match st.training_mode {
+                        TrainingMode::Detector => st.navigate_to(0),
+                        TrainingMode::Profiler => st.profiler.navigate_to(0),
+                        TrainingMode::Agent => {}
+                    }
+                    drop(st);
                     update_ui();
                     glib::Propagation::Stop
                 }
                 k if k == GdkKey::End => {
-                    let last = state.borrow().images.len().saturating_sub(1);
-                    state.borrow_mut().navigate_to(last);
+                    let mut st = state.borrow_mut();
+                    match st.training_mode {
+                        TrainingMode::Detector => {
+                            let last = st.images.len().saturating_sub(1);
+                            st.navigate_to(last);
+                        }
+                        TrainingMode::Profiler => {
+                            let last = st.profiler.frames.len().saturating_sub(1);
+                            st.profiler.navigate_to(last);
+                        }
+                        TrainingMode::Agent => {}
+                    }
+                    drop(st);
                     update_ui();
                     glib::Propagation::Stop
                 }
                 k if k == GdkKey::Page_Up => {
-                    state.borrow_mut().navigate_prev_tag();
+                    if mode == TrainingMode::Detector {
+                        state.borrow_mut().navigate_prev_tag();
+                    } else if mode == TrainingMode::Profiler {
+                        // Jump 20 frames back in profiler
+                        let mut st = state.borrow_mut();
+                        let target = st.profiler.current_index.saturating_sub(20);
+                        st.profiler.navigate_to(target);
+                    }
                     update_ui();
                     glib::Propagation::Stop
                 }
                 k if k == GdkKey::Page_Down => {
-                    state.borrow_mut().navigate_next_tag();
+                    if mode == TrainingMode::Detector {
+                        state.borrow_mut().navigate_next_tag();
+                    } else if mode == TrainingMode::Profiler {
+                        // Jump 20 frames forward in profiler
+                        let mut st = state.borrow_mut();
+                        let target = (st.profiler.current_index + 20)
+                            .min(st.profiler.frames.len().saturating_sub(1));
+                        st.profiler.navigate_to(target);
+                    }
                     update_ui();
                     glib::Propagation::Stop
                 }
                 k if k == GdkKey::F5 => {
-                    // Refresh image list (rescan directories)
-                    state.borrow_mut().refresh_images();
+                    let mut st = state.borrow_mut();
+                    match st.training_mode {
+                        TrainingMode::Detector => st.refresh_images(),
+                        TrainingMode::Profiler => st.profiler.refresh_frames(),
+                        TrainingMode::Agent => {}
+                    }
+                    drop(st);
                     update_ui();
                     glib::Propagation::Stop
                 }
@@ -3849,6 +5636,7 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                 if st.modified {
                     st.save_current();
                 }
+                st.profiler.save_current();
             }
 
             // Signal pipeline-bg thread to stop
@@ -3896,6 +5684,11 @@ fn draw_annotator(cr: &cairo::Context, width: f64, height: f64, state: &Annotato
     cr.set_source_rgb(0.12, 0.12, 0.14);
     cr.rectangle(0.0, 0.0, width, height);
     let _ = cr.fill();
+
+    if state.training_mode == TrainingMode::Profiler {
+        draw_profiler(cr, width, height, state);
+        return;
+    }
 
     if state.images.is_empty() {
         cr.set_source_rgb(1.0, 1.0, 1.0);
@@ -4046,4 +5839,151 @@ fn draw_annotator(cr: &cairo::Context, width: f64, height: f64, state: &Annotato
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Profiler drawing
+// ---------------------------------------------------------------------------
+
+fn draw_profiler(cr: &cairo::Context, width: f64, height: f64, state: &AnnotatorState) {
+    let profiler = &state.profiler;
+
+    if profiler.frames.is_empty() {
+        cr.set_source_rgb(1.0, 1.0, 1.0);
+        cr.select_font_face("monospace", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+        cr.set_font_size(18.0);
+        cr.move_to(width / 2.0 - 100.0, height / 2.0);
+        let _ = cr.show_text("No profiler frames");
+        cr.move_to(width / 2.0 - 120.0, height / 2.0 + 24.0);
+        cr.set_font_size(13.0);
+        let _ = cr.show_text("Run + Collect to capture bar profiles");
+        return;
+    }
+
+    let Some(ref surface) = profiler.current_surface else {
+        return;
+    };
+
+    // The profile image is tiny (20x256). Scale it up to fill the view comfortably.
+    let img_w = profiler.img_width as f64;
+    let img_h = profiler.img_height as f64;
+    if img_w < 1.0 || img_h < 1.0 {
+        return;
+    }
+
+    // Compute scale to fit, applying zoom
+    let base = (width / img_w).min(height / img_h);
+    let scale = base * state.zoom;
+    let ox = (width - img_w * scale) / 2.0 + state.pan_x;
+    let oy = (height - img_h * scale) / 2.0 + state.pan_y;
+
+    // --- Current frame at full opacity (drawn first as base layer) ---
+    cr.save().ok();
+    cr.translate(ox, oy);
+    cr.scale(scale, scale);
+    cr.set_source_surface(surface, 0.0, 0.0).ok();
+    cr.source().set_filter(cairo::Filter::Nearest);
+    let _ = cr.paint();
+    cr.restore().ok();
+
+    // --- Onion skin: next frames via multiply-blend at decreasing opacity ---
+    // Multiply darkens rather than whitening, so stacked layers won't blow
+    // out to full white — fish/bar features remain visible through onion.
+    // This approximates Linear Burn (which Cairo doesn't have natively).
+    if profiler.show_onion {
+        let onion_alphas: [f64; 5] = [0.25, 0.20, 0.15, 0.10, 0.05];
+        for i in (0..onion_alphas.len()).rev() {
+            let frame_idx = profiler.current_index + i + 1;
+            if frame_idx >= profiler.frames.len() {
+                continue;
+            }
+            let onion_path = &profiler.frames[frame_idx];
+            if let Some((onion_surface, _, _)) = load_image_surface(onion_path) {
+                cr.save().ok();
+                cr.translate(ox, oy);
+                cr.scale(scale, scale);
+                cr.set_source_surface(&onion_surface, 0.0, 0.0).ok();
+                cr.source().set_filter(cairo::Filter::Nearest);
+                cr.set_operator(cairo::Operator::Multiply);
+                let _ = cr.paint_with_alpha(onion_alphas[i]);
+                cr.restore().ok();
+            }
+        }
+        // Restore default operator for subsequent drawing
+        cr.set_operator(cairo::Operator::Over);
+    }
+
+    // --- Scalar horizontal lines ---
+    let current_path = profiler.current_frame().map(|p| p.to_path_buf());
+    let label = current_path.as_ref().and_then(|p| profiler.labels.get(p));
+
+    let draw_hline = |cr: &cairo::Context, norm: f32, r: f64, g: f64, b: f64, dashed: bool| {
+        // norm: 0.0 = bottom (row img_h-1), 1.0 = top (row 0)
+        let row_y = (1.0 - norm as f64) * (img_h - 1.0);
+        let wy = oy + row_y * scale;
+        let extend = 20.0; // extend past image edges
+        let lx = ox - extend;
+        let rx = ox + img_w * scale + extend;
+
+        cr.set_source_rgba(r, g, b, 0.9);
+        cr.set_line_width(2.0);
+        if dashed {
+            cr.set_dash(&[6.0, 4.0], 0.0);
+        }
+        cr.move_to(lx, wy);
+        cr.line_to(rx, wy);
+        let _ = cr.stroke();
+        if dashed {
+            cr.set_dash(&[], 0.0); // reset
+        }
+    };
+
+    if let Some(label) = label {
+        let active = profiler.active_scalar;
+        // Bar top: white, solid if selected / dotted if not
+        if let Some(bt) = label.bar_top {
+            draw_hline(cr, bt, 1.0, 1.0, 1.0, active != ProfilerScalar::BarTop);
+        }
+        // Bar bottom: white, solid if selected / dotted if not
+        if let Some(bb) = label.bar_bottom {
+            draw_hline(cr, bb, 1.0, 1.0, 1.0, active != ProfilerScalar::BarBottom);
+        }
+        // Fish: magenta, solid if selected / dotted if not
+        if let Some(fish) = label.fish {
+            draw_hline(cr, fish, 1.0, 0.2, 1.0, active != ProfilerScalar::Fish);
+        }
+    }
+
+    // --- Cursor guide line ---
+    {
+        let cursor_wy = profiler.cursor_y;
+        // Only draw if cursor is within the image area
+        if cursor_wy >= oy && cursor_wy <= oy + img_h * scale {
+            let extend = 20.0;
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.25);
+            cr.set_line_width(1.0);
+            cr.set_dash(&[3.0, 3.0], 0.0);
+            cr.move_to(ox - extend, cursor_wy);
+            cr.line_to(ox + img_w * scale + extend, cursor_wy);
+            let _ = cr.stroke();
+            cr.set_dash(&[], 0.0);
+
+            // Show the normalized value next to cursor
+            let row_y = (cursor_wy - oy) / scale;
+            let norm = 1.0 - row_y / (img_h - 1.0);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.6);
+            cr.select_font_face("monospace", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+            cr.set_font_size(11.0);
+            cr.move_to(ox + img_w * scale + 24.0, cursor_wy + 4.0);
+            let _ = cr.show_text(&format!("{:.3}", norm.clamp(0.0, 1.0)));
+        }
+    }
+
+    // --- Active scalar indicator + onion state ---
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.7);
+    cr.select_font_face("monospace", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    cr.set_font_size(12.0);
+    let onion_tag = if profiler.show_onion { "O:on" } else { "O:off" };
+    cr.move_to(8.0, height - 8.0);
+    let _ = cr.show_text(&format!("{}  {}", profiler.active_scalar.label(), onion_tag));
 }
