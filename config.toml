@@ -42,7 +42,6 @@ window_title = "VRChat"
 [brain]
 active = "neural"
 model_path = "models/best.pt"
-skill_osc_addr = "/input/GrabRight"
 
 [training]
 replay_buffer_capacity = 100000
