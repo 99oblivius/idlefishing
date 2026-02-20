@@ -1,6 +1,6 @@
 //! Runtime module: game loop, capture loop, vision worker, daemon/IPC.
 //!
-//! Wires together capture -> vision -> controller -> brain -> OSC into a
+//! Wires together capture -> vision -> controller -> brain -> input into a
 //! cohesive game loop. Provides daemon management via PID file and Unix socket.
 
 use std::io::{BufRead, Write as IoWrite};
@@ -16,6 +16,9 @@ use tokio::sync::watch;
 use crate::config::Config;
 use crate::overlay::{DebugMarker, DebugStrip, DetectedShape, OverlayState};
 use crate::vision::{VisionPipeline, VisionResult};
+use crate::brain;
+use crate::controller::{FishingController, states::{VisionSignals, FishingPhase}};
+use crate::input::InputClient;
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -42,6 +45,7 @@ pub async fn run_async(
     bar_confidence: Arc<AtomicU32>,
     profiler_capture_flag: Arc<std::sync::atomic::AtomicBool>,
     profiler_capture_tx: Arc<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<ProfilerCaptureFrame>>>>,
+    human_override_rx: Option<std::sync::mpsc::Receiver<bool>>,
 ) -> Result<()> {
     // Start capture (async -- portal negotiation for PipeWire)
     let mut source = crate::capture::create_capture(&config.capture).await?;
@@ -70,6 +74,25 @@ pub async fn run_async(
         })
         .context("Failed to spawn vision worker thread")?;
 
+    // Create brain, controller, and mouse input client (only when brain is active)
+    let mut brain = brain::create_brain(&config, human_override_rx);
+    let mut controller = brain.as_ref().map(|_| FishingController::new(config.controller.clone()));
+    let win_title = config.overlay.window_title.clone();
+    let mut input_client = if brain.is_some() {
+        match InputClient::new(&win_title) {
+            Ok(client) => {
+                tracing::info!("Input client ready for window \"{}\"", win_title);
+                Some(client)
+            }
+            Err(e) => {
+                tracing::error!("Input client failed — automation disabled: {:#}", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // Run the game loop
     game_loop(
         config,
@@ -80,6 +103,9 @@ pub async fn run_async(
         &mut shutdown_rx,
         profiler_capture_flag,
         profiler_capture_tx,
+        &mut brain,
+        &mut controller,
+        &mut input_client,
     )
     .await
 }
@@ -169,6 +195,9 @@ async fn game_loop(
     shutdown_rx: &mut watch::Receiver<bool>,
     profiler_capture_flag: Arc<std::sync::atomic::AtomicBool>,
     profiler_capture_tx: Arc<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<ProfilerCaptureFrame>>>>,
+    brain: &mut Option<Box<dyn brain::Brain>>,
+    controller: &mut Option<FishingController>,
+    input_client: &mut Option<InputClient>,
 ) -> Result<()> {
     let start_time = Instant::now();
 
@@ -257,24 +286,10 @@ async fn game_loop(
             }
         }
 
-        // If no vision result yet, still send overlay with the frame
-        // (so the overlay tracks the window even before first detection).
-        let vision_result = match &last_vision {
-            Some(v) => v,
-            None => {
-                // No vision result yet — still update overlay with frame + geom
-                let empty = VisionResult::default();
-                let overlay_state = build_overlay_state(
-                    &empty,
-                    "initializing",
-                    current_fps,
-                    &frame,
-                    window_geom.as_ref(),
-                );
-                let _ = overlay_tx.try_send(overlay_state);
-                continue;
-            }
-        };
+        // Use latest vision result, or a default if vision hasn't produced one yet.
+        // The controller must still run (cast/hook/collect don't need vision).
+        let empty_vision = VisionResult::default();
+        let vision_result = last_vision.as_ref().unwrap_or(&empty_vision);
 
         // 4. Query window geometry (throttled to every ~500ms)
         if last_geom_query.elapsed() >= Duration::from_millis(500) {
@@ -353,8 +368,105 @@ async fn game_loop(
             }
         }
 
-        // 6. Build detection-focused status
-        let phase = if vision_result.skill_check.is_some() {
+        // 6. Automation: controller + brain
+        let mut ctrl_phase_str = String::new();
+        let mut brain_name_str = String::new();
+        let mut brain_action_str = String::new();
+        let mut brain_debug_info: Option<brain::BrainDebugInfo> = None;
+
+        if let Some(ref mut ctrl) = controller {
+            // Build VisionSignals from VisionResult
+            let signals = VisionSignals {
+                bite_detected: vision_result.bite_detected,
+                skill_check_active: vision_result.skill_check.is_some(),
+                bar_position: vision_result.skill_check.as_ref().map(|sc| sc.bar_position),
+                dot_position: vision_result.skill_check.as_ref().map(|sc| sc.dot_position),
+                progress: vision_result.skill_check.as_ref().map(|sc| sc.progress),
+            };
+
+            // Track phase before update to detect transitions
+            let prev_phase = ctrl.phase();
+
+            // Update controller state machine
+            let ctrl_action = ctrl.update(&signals);
+            let cur_phase = ctrl.phase();
+            ctrl_phase_str = cur_phase.to_string();
+
+            // Handle controller actions (cast/hook/collect — non-skill-check phases)
+            if let Some(action) = ctrl_action {
+                if let Some(ref mut client) = input_client {
+                    tracing::debug!(phase = %cur_phase, ?action, "Controller action");
+                    match action {
+                        crate::controller::states::Action::Press => {
+                            let _ = client.click();
+                        }
+                        crate::controller::states::Action::Release => {
+                            let _ = client.release();
+                        }
+                    }
+                } else {
+                    tracing::warn!(phase = %cur_phase, ?action, "No input client — action dropped");
+                }
+            }
+
+            // During SKILL_CHECK, let the brain control mouse input
+            if cur_phase == FishingPhase::SkillCheck {
+                if let Some(ref sc) = vision_result.skill_check {
+                    if let Some(ref mut br) = brain {
+                        brain_name_str = br.name().to_string();
+
+                        let input = brain::SkillCheckInput {
+                            bar_top: sc.bar_top,
+                            bar_position: sc.bar_position,
+                            bar_bottom: sc.bar_bottom,
+                            bar_velocity: sc.bar_velocity,
+                            bar_acceleration: sc.bar_acceleration,
+                            dot_position: sc.dot_position,
+                            dot_velocity: sc.dot_velocity,
+                            dot_acceleration: sc.dot_acceleration,
+                            progress: sc.progress,
+                        };
+
+                        let action = br.decide(&input);
+                        brain_action_str = format!("{:?}", action);
+                        brain_debug_info = br.debug_info();
+
+                        // Only send to game if brain is not in shadow mode
+                        if !br.is_shadow() {
+                            if let Some(ref mut client) = input_client {
+                                match action {
+                                    brain::Action::Press => { let _ = client.press(); }
+                                    brain::Action::Release => { let _ = client.release(); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Detect transition OUT of skill check (fires once)
+            if prev_phase == FishingPhase::SkillCheck && cur_phase != FishingPhase::SkillCheck {
+                // Release mouse if brain was pressing
+                if let Some(ref mut client) = input_client {
+                    if client.is_pressed() {
+                        let _ = client.release();
+                        // For Lost: the release acts as a game cast
+                        if cur_phase == FishingPhase::Lost {
+                            ctrl.notify_release_cast();
+                        }
+                    }
+                }
+                // Reset brain shadow mode
+                if let Some(ref mut br) = brain {
+                    br.end_round();
+                }
+            }
+        }
+
+        // 7. Build detection-focused status (fallback when no automation)
+        let phase = if !ctrl_phase_str.is_empty() {
+            ctrl_phase_str.clone()
+        } else if vision_result.skill_check.is_some() {
             "bars found".to_string()
         } else if vision_result.bite_detected {
             "bite found".to_string()
@@ -362,14 +474,18 @@ async fn game_loop(
             "detecting".to_string()
         };
 
-        // 7. Send overlay update (non-blocking)
-        let overlay_state = build_overlay_state(
+        // 8. Send overlay update (non-blocking)
+        let mut overlay_state = build_overlay_state(
             vision_result,
             &phase,
             current_fps,
             &frame,
             window_geom.as_ref(),
         );
+        overlay_state.controller_phase = ctrl_phase_str;
+        overlay_state.brain_name = brain_name_str;
+        overlay_state.brain_action = brain_action_str;
+        overlay_state.brain_debug = brain_debug_info;
         let _ = overlay_tx.try_send(overlay_state);
     }
 
@@ -744,6 +860,10 @@ fn build_overlay_state(
         cuda_active: vision.cuda_active,
         shapes,
         debug_strips,
+        controller_phase: String::new(),
+        brain_name: String::new(),
+        brain_action: String::new(),
+        brain_debug: None,
     }
 }
 
