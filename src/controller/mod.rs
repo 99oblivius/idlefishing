@@ -37,6 +37,9 @@ pub struct FishingController {
     /// Set by the runtime when releasing the mouse on SkillCheck→Lost
     /// (the release acts as a game cast, so Lost should skip to WaitingForBite).
     release_was_cast: bool,
+    /// Latched true once a bite is seen during WAITING_FOR_BITE.
+    /// Prevents the recast timeout from firing after a bite was detected.
+    bite_seen: bool,
 }
 
 /// Duration the skill bars must be absent before declaring end-of-minigame.
@@ -65,6 +68,7 @@ impl FishingController {
             last_progress: 0.0,
             vision_lost_at: None,
             release_was_cast: false,
+            bite_seen: false,
         }
     }
 
@@ -74,6 +78,7 @@ impl FishingController {
     }
 
     /// Get stats.
+    #[allow(dead_code)]
     pub fn stats(&self) -> &ControllerStats {
         &self.stats
     }
@@ -98,19 +103,20 @@ impl FishingController {
     pub fn notify_release_cast(&mut self) {
         self.release_was_cast = true;
         self.stats.casts += 1;
-        info!("Release-on-exit counted as cast #{}", self.stats.casts);
     }
 
     /// Transition to a new phase.
     fn transition(&mut self, new_phase: FishingPhase, reason: &str) {
         if self.phase != new_phase {
-            info!("{} → {} ({})", self.phase, new_phase, reason);
+            let s = &self.stats;
+            info!("{} → {} ({}) [{}c {}b {}w {}l]", self.phase, new_phase, reason, s.casts, s.bites, s.catches, s.losses);
             self.phase = new_phase;
             self.phase_entered = Instant::now();
             self.action_sent = false;
             self.last_progress = 0.0;
             self.vision_lost_at = None;
             self.release_was_cast = false;
+            self.bite_seen = false;
         }
     }
 
@@ -122,7 +128,6 @@ impl FishingController {
         if !self.action_sent {
             self.action_sent = true;
             self.stats.casts += 1;
-            info!("Casting (cast #{})", self.stats.casts);
             return Some(Action::Press);
         }
         if elapsed >= Duration::from_millis(100) {
@@ -131,14 +136,14 @@ impl FishingController {
         None
     }
 
-    /// WAITING_FOR_BITE: wait for a bite, recast if none within 15s.
+    /// WAITING_FOR_BITE: wait for a bite, recast if none within timeout.
     fn update_waiting_for_bite(&mut self, signals: &VisionSignals, elapsed: Duration) -> Option<Action> {
         if signals.bite_detected {
+            self.bite_seen = true;
             self.stats.bites += 1;
             self.transition(FishingPhase::BiteDetected, "bite!");
-        } else if elapsed >= Duration::from_secs(15) {
-            info!("No bite in 15s — recasting");
-            self.transition(FishingPhase::Idle, "no bite timeout, recasting");
+        } else if !self.bite_seen && elapsed >= Duration::from_secs_f32(self.config.waiting_for_bite_timeout) {
+            self.transition(FishingPhase::Idle, "no bite timeout");
         }
         None
     }
@@ -148,7 +153,6 @@ impl FishingController {
     fn update_bite_detected(&mut self, signals: &VisionSignals, elapsed: Duration) -> Option<Action> {
         if !self.action_sent {
             self.action_sent = true;
-            info!("Hooking fish");
             return Some(Action::Press);
         }
         if signals.skill_check_active {
@@ -157,8 +161,7 @@ impl FishingController {
         }
         let timeout = Duration::from_secs_f32(self.config.bite_detected_timeout);
         if elapsed >= timeout {
-            info!("Skill bars never appeared, recasting");
-            self.transition(FishingPhase::Idle, "no bars, recasting");
+            self.transition(FishingPhase::Idle, "no bars");
         }
         None
     }
@@ -180,14 +183,18 @@ impl FishingController {
             if lost_at.elapsed() >= VISION_LOSS_TIMEOUT {
                 if self.last_progress > 0.2 {
                     self.stats.catches += 1;
-                    info!("Bars gone, progress {:.0}% — caught!", self.last_progress * 100.0);
-                    self.transition(FishingPhase::Caught, "fish caught");
+                    self.transition(FishingPhase::Caught, &format!("caught {:.0}%", self.last_progress * 100.0));
                 } else {
                     self.stats.losses += 1;
-                    info!("Bars gone, progress {:.0}% — lost", self.last_progress * 100.0);
-                    self.transition(FishingPhase::Lost, "fish lost");
+                    self.transition(FishingPhase::Lost, &format!("lost {:.0}%", self.last_progress * 100.0));
                 }
             }
+        }
+
+        // Safety: force release when progress is very low to prevent
+        // hold-while-losing → release-casts → double-cast desync.
+        if self.last_progress > 0.0 && self.last_progress < 0.1 {
+            return Some(Action::Release);
         }
 
         // Brain handles press/release — caller queries brain separately
@@ -198,22 +205,20 @@ impl FishingController {
     fn update_caught(&mut self, elapsed: Duration) -> Option<Action> {
         if !self.action_sent {
             self.action_sent = true;
-            info!("Collecting fish");
             return Some(Action::Press);
         }
-        if elapsed >= Duration::from_millis(500) {
+        if elapsed >= Duration::from_secs_f32(self.config.caught_wait) {
             self.transition(FishingPhase::Idle, "collected, recasting");
         }
         None
     }
 
-    /// LOST: wait 500ms cooldown, → recast (or skip to WaitingForBite if
+    /// LOST: cooldown, → recast (or skip to WaitingForBite if
     /// the mouse release on skill-check exit already cast the rod).
     fn update_lost(&mut self, elapsed: Duration) -> Option<Action> {
-        if elapsed >= Duration::from_millis(500) {
+        if elapsed >= Duration::from_secs_f32(self.config.lost_cooldown) {
             if self.release_was_cast {
-                info!("Release already cast — skipping to wait for bite");
-                self.transition(FishingPhase::WaitingForBite, "release cast, waiting");
+                self.transition(FishingPhase::WaitingForBite, "release-cast");
             } else {
                 self.transition(FishingPhase::Idle, "cooldown done, recasting");
             }
@@ -241,8 +246,6 @@ mod tests {
         let signals = VisionSignals {
             bite_detected: false,
             skill_check_active: false,
-            bar_position: None,
-            dot_position: None,
             progress: None,
         };
 
@@ -266,8 +269,6 @@ mod tests {
         let signals = VisionSignals {
             bite_detected: true,
             skill_check_active: false,
-            bar_position: None,
-            dot_position: None,
             progress: None,
         };
         controller.update(&signals);
@@ -285,8 +286,6 @@ mod tests {
         let active = VisionSignals {
             bite_detected: false,
             skill_check_active: true,
-            bar_position: Some(0.5),
-            dot_position: Some(0.5),
             progress: Some(0.8),
         };
         controller.update(&active);
@@ -295,8 +294,6 @@ mod tests {
         let gone = VisionSignals {
             bite_detected: false,
             skill_check_active: false,
-            bar_position: None,
-            dot_position: None,
             progress: None,
         };
         controller.update(&gone);
@@ -320,8 +317,6 @@ mod tests {
         let active = VisionSignals {
             bite_detected: false,
             skill_check_active: true,
-            bar_position: Some(0.5),
-            dot_position: Some(0.5),
             progress: Some(0.1),
         };
         controller.update(&active);
@@ -330,8 +325,6 @@ mod tests {
         let gone = VisionSignals {
             bite_detected: false,
             skill_check_active: false,
-            bar_position: None,
-            dot_position: None,
             progress: None,
         };
         controller.update(&gone);
@@ -355,8 +348,6 @@ mod tests {
         let signals = VisionSignals {
             bite_detected: false,
             skill_check_active: false,
-            bar_position: None,
-            dot_position: None,
             progress: None,
         };
 

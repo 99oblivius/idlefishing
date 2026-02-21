@@ -8,7 +8,6 @@ pub struct Config {
     pub capture: CaptureConfig,
     pub vision: VisionConfig,
     pub controller: ControllerConfig,
-    pub pid: PidConfig,
     pub overlay: OverlayConfig,
     pub brain: BrainConfig,
     pub training: TrainingConfig,
@@ -27,8 +26,6 @@ pub struct CaptureConfig {
     pub restore_token: String,
     /// Fallback output name for grim
     pub grim_output: String,
-    /// Frame rate target (Hz)
-    pub target_fps: u32,
 }
 
 /// Vision processing configuration
@@ -41,9 +38,6 @@ pub struct VisionConfig {
     // Velocity smoothing (EMA alpha)
     pub velocity_smoothing: f32,
     pub acceleration_smoothing: f32,
-
-    // Optional color hints
-    pub color_hints: ColorHintsConfig,
 
     // YOLO object detection
     /// Path to ONNX model file.
@@ -65,13 +59,6 @@ pub struct VisionConfig {
     pub bar_cnn_path: String,
 }
 
-/// Optional HSV color hints for disambiguation
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct ColorHintsConfig {
-    /// Progress gauge hue range (optional)
-    pub progress_gauge_hue_range: Option<[u32; 2]>,
-}
-
 /// Controller state machine configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ControllerConfig {
@@ -83,24 +70,10 @@ pub struct ControllerConfig {
     pub lost_cooldown: f32,
 }
 
-/// PID controller configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PidConfig {
-    pub kp: f32,
-    pub ki: f32,
-    pub kd: f32,
-    pub threshold: f32,
-    pub anti_windup_limit: f32,
-}
-
 /// Overlay display configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OverlayConfig {
     pub enabled: bool,
-    /// Anchor position: "top-left", "top-right", "bottom-left", "bottom-right"
-    pub anchor: String,
-    pub width: u32,
-    pub height: u32,
     /// Window title substring to match for geometry tracking (e.g. "VRChat")
     pub window_title: String,
 }
@@ -117,42 +90,49 @@ pub struct BrainConfig {
 /// Training configuration for neural network
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrainingConfig {
-    pub replay_buffer_capacity: usize,
     pub batch_size: usize,
     pub learning_rate: f32,
-    pub training_steps_per_sync: u32,
     pub human_override_weight: f32,
 }
 
 /// Neural brain architecture/training configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NeuralConfig {
-    /// EMA fast timescale (seconds)
-    pub ema_fast_tau: f32,
-    /// EMA medium timescale (seconds)
-    pub ema_medium_tau: f32,
-    /// EMA slow timescale (seconds)
-    pub ema_slow_tau: f32,
     /// First hidden layer size
     pub hidden1: usize,
     /// Second hidden layer size
     pub hidden2: usize,
-    /// Frames between SGD mini-batch steps
-    pub train_interval: u32,
     /// Auto-save interval (seconds)
     pub save_interval_secs: u32,
+    /// Discount factor for future rewards
+    pub gamma: f32,
+    /// GAE lambda for advantage estimation
+    pub gae_lambda: f32,
+    /// PPO clipping epsilon
+    pub clip_epsilon: f32,
+    /// Number of PPO optimization epochs per update
+    pub ppo_epochs: u32,
+    /// Value loss coefficient in combined PPO loss
+    pub value_loss_coeff: f32,
+    /// Entropy bonus coefficient for exploration
+    pub entropy_coeff: f32,
+    /// Reward weight for progress delta
+    pub progress_reward_weight: f32,
 }
 
 impl Default for NeuralConfig {
     fn default() -> Self {
         Self {
-            ema_fast_tau: 0.15,
-            ema_medium_tau: 0.75,
-            ema_slow_tau: 3.0,
             hidden1: 48,
             hidden2: 24,
-            train_interval: 16,
             save_interval_secs: 60,
+            gamma: 0.99,
+            gae_lambda: 0.95,
+            clip_epsilon: 0.2,
+            ppo_epochs: 4,
+            value_loss_coeff: 0.5,
+            entropy_coeff: 0.01,
+            progress_reward_weight: 5.0,
         }
     }
 }
@@ -244,7 +224,6 @@ impl Default for Config {
             capture: CaptureConfig::default(),
             vision: VisionConfig::default(),
             controller: ControllerConfig::default(),
-            pid: PidConfig::default(),
             overlay: OverlayConfig::default(),
             brain: BrainConfig::default(),
             training: TrainingConfig::default(),
@@ -260,7 +239,6 @@ impl Default for CaptureConfig {
             backend: "pipewire".to_string(),
             restore_token: String::new(),
             grim_output: String::new(),
-            target_fps: 60,
         }
     }
 }
@@ -275,9 +253,6 @@ impl Default for VisionConfig {
             // Velocity smoothing
             velocity_smoothing: 0.3,
             acceleration_smoothing: 0.3,
-
-            // Color hints
-            color_hints: ColorHintsConfig::default(),
 
             // YOLO
             model_path: String::new(),
@@ -304,25 +279,10 @@ impl Default for ControllerConfig {
     }
 }
 
-impl Default for PidConfig {
-    fn default() -> Self {
-        Self {
-            kp: 2.0,
-            ki: 0.1,
-            kd: 0.5,
-            threshold: 0.0,
-            anti_windup_limit: 1.0,
-        }
-    }
-}
-
 impl Default for OverlayConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            anchor: "top-right".to_string(),
-            width: 400,
-            height: 300,
             window_title: "VRChat".to_string(),
         }
     }
@@ -332,7 +292,7 @@ impl Default for BrainConfig {
     fn default() -> Self {
         Self {
             active: "heuristic".to_string(),
-            model_path: "models/brain.safetensors".to_string(),
+            model_path: "models/brains/brain.safetensors".to_string(),
         }
     }
 }
@@ -340,10 +300,8 @@ impl Default for BrainConfig {
 impl Default for TrainingConfig {
     fn default() -> Self {
         Self {
-            replay_buffer_capacity: 100000,
             batch_size: 64,
-            learning_rate: 0.001,
-            training_steps_per_sync: 100,
+            learning_rate: 0.0003,
             human_override_weight: 3.0,
         }
     }
@@ -361,16 +319,12 @@ mod tests {
 
         let config = config.unwrap();
         assert_eq!(config.capture.backend, "pipewire");
-        assert_eq!(config.capture.target_fps, 60);
-        assert_eq!(config.brain.active, "heuristic");
     }
 
     #[test]
     fn test_default_config() {
         let config = Config::default();
         assert_eq!(config.capture.backend, "pipewire");
-        assert_eq!(config.capture.target_fps, 60);
-        assert_eq!(config.pid.kp, 2.0);
         assert_eq!(config.overlay.enabled, false);
         assert_eq!(config.brain.active, "heuristic");
         assert_eq!(config.training.batch_size, 64);

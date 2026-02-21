@@ -1,10 +1,8 @@
-//! Runtime module: game loop, capture loop, vision worker, daemon/IPC.
+//! Runtime module: game loop, capture loop, vision worker.
 //!
 //! Wires together capture -> vision -> controller -> brain -> input into a
-//! cohesive game loop. Provides daemon management via PID file and Unix socket.
+//! cohesive game loop.
 
-use std::io::{BufRead, Write as IoWrite};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -55,9 +53,8 @@ pub async fn run_async(
 
     // Spawn capture loop on a blocking thread
     let capture_shutdown = shutdown_rx.clone();
-    let target_fps = config.capture.target_fps;
     tokio::task::spawn_blocking(move || {
-        capture_loop(&mut *source, frame_tx, capture_shutdown, target_fps);
+        capture_loop(&mut *source, frame_tx, capture_shutdown, 60);
     });
 
     // Vision worker on a dedicated std::thread with rendezvous channels
@@ -379,8 +376,6 @@ async fn game_loop(
             let signals = VisionSignals {
                 bite_detected: vision_result.bite_detected,
                 skill_check_active: vision_result.skill_check.is_some(),
-                bar_position: vision_result.skill_check.as_ref().map(|sc| sc.bar_position),
-                dot_position: vision_result.skill_check.as_ref().map(|sc| sc.dot_position),
                 progress: vision_result.skill_check.as_ref().map(|sc| sc.progress),
             };
 
@@ -392,24 +387,31 @@ async fn game_loop(
             let cur_phase = ctrl.phase();
             ctrl_phase_str = cur_phase.to_string();
 
-            // Handle controller actions (cast/hook/collect — non-skill-check phases)
+            // Handle controller actions (cast/hook/collect + safety overrides)
+            let mut ctrl_override = false;
             if let Some(action) = ctrl_action {
                 if let Some(ref mut client) = input_client {
                     tracing::debug!(phase = %cur_phase, ?action, "Controller action");
                     match action {
                         crate::controller::states::Action::Press => {
-                            let _ = client.click();
+                            let _ = client.press();
                         }
                         crate::controller::states::Action::Release => {
                             let _ = client.release();
                         }
+                    }
+                    // If controller issued an action during SkillCheck, it's a safety
+                    // override — skip the brain's action this frame.
+                    if cur_phase == FishingPhase::SkillCheck {
+                        ctrl_override = true;
                     }
                 } else {
                     tracing::warn!(phase = %cur_phase, ?action, "No input client — action dropped");
                 }
             }
 
-            // During SKILL_CHECK, let the brain control mouse input
+            // During SKILL_CHECK, always run the brain (for learning + debug overlay).
+            // Only skip sending its action when the controller safety-overrides.
             if cur_phase == FishingPhase::SkillCheck {
                 if let Some(ref sc) = vision_result.skill_check {
                     if let Some(ref mut br) = brain {
@@ -420,10 +422,8 @@ async fn game_loop(
                             bar_position: sc.bar_position,
                             bar_bottom: sc.bar_bottom,
                             bar_velocity: sc.bar_velocity,
-                            bar_acceleration: sc.bar_acceleration,
                             dot_position: sc.dot_position,
                             dot_velocity: sc.dot_velocity,
-                            dot_acceleration: sc.dot_acceleration,
                             progress: sc.progress,
                         };
 
@@ -431,8 +431,8 @@ async fn game_loop(
                         brain_action_str = format!("{:?}", action);
                         brain_debug_info = br.debug_info();
 
-                        // Only send to game if brain is not in shadow mode
-                        if !br.is_shadow() {
+                        // Send brain's action unless controller overrode or shadow mode
+                        if !ctrl_override && !br.is_shadow() {
                             if let Some(ref mut client) = input_client {
                                 match action {
                                     brain::Action::Press => { let _ = client.press(); }
@@ -727,29 +727,6 @@ fn build_overlay_state(
         }
     }
 
-    // -- Compute pixel coordinates for bar/dot position markers ---------------
-    let (bar_x, bar_y, dot_x, dot_y) = if let (Some(ref pair), Some(ref sc_state)) =
-        (&vision.bar_pair, &vision.skill_check)
-    {
-        let corners = &pair.skill_bar.corners;
-        let bot_x = (corners[2].x + corners[3].x) / 2.0;
-        let bot_y = (corners[2].y + corners[3].y) / 2.0;
-        let top_x = (corners[0].x + corners[1].x) / 2.0;
-        let top_y = (corners[0].y + corners[1].y) / 2.0;
-
-        let bar_t = sc_state.bar_position;
-        let bx = bot_x + (top_x - bot_x) * bar_t;
-        let by = bot_y + (top_y - bot_y) * bar_t;
-
-        let dot_t = sc_state.dot_position;
-        let dx = bot_x + (top_x - bot_x) * dot_t;
-        let dy = bot_y + (top_y - bot_y) * dot_t;
-
-        (bx, by, dx, dy)
-    } else {
-        (0.0, 0.0, 0.0, 0.0)
-    };
-
     let (wx, wy, ww, wh, monitor_name) = if let Some(g) = geom {
         (g.x as f64, g.y as f64, g.w as f64, g.h as f64, g.monitor_name.clone())
     } else {
@@ -840,17 +817,8 @@ fn build_overlay_state(
     OverlayState {
         frame: Some(Arc::clone(frame)),
         phase: phase.to_string(),
-        bar_x,
-        bar_y,
-        dot_x,
-        dot_y,
-        bar_vx: 0.0,
-        bar_vy: sc.map(|s| s.bar_velocity).unwrap_or(0.0),
-        dot_vx: 0.0,
-        dot_vy: sc.map(|s| s.dot_velocity).unwrap_or(0.0),
         progress: sc.map(|s| s.progress).unwrap_or(0.0),
         fps,
-        latency_ms: vision.processing_time.as_secs_f32() * 1000.0,
         window_x: wx,
         window_y: wy,
         window_w: ww,
@@ -867,177 +835,3 @@ fn build_overlay_state(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Daemon / IPC
-// ---------------------------------------------------------------------------
-
-fn runtime_dir() -> PathBuf {
-    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(dir)
-}
-
-pub fn pid_file_path() -> PathBuf {
-    runtime_dir().join("idlefishing.pid")
-}
-
-pub fn socket_path() -> PathBuf {
-    runtime_dir().join("idlefishing.sock")
-}
-
-/// Check if a daemon is already running.
-pub fn is_daemon_running() -> bool {
-    let pid_path = pid_file_path();
-    if !pid_path.exists() {
-        return false;
-    }
-    if let Ok(pid_str) = std::fs::read_to_string(&pid_path) {
-        if let Ok(pid) = pid_str.trim().parse::<i32>() {
-            // Check if process exists
-            unsafe {
-                return libc::kill(pid, 0) == 0;
-            }
-        }
-    }
-    false
-}
-
-/// Write PID file for the current process.
-pub fn write_pid_file() -> Result<()> {
-    let pid = std::process::id();
-    std::fs::write(pid_file_path(), pid.to_string())
-        .context("Failed to write PID file")?;
-    Ok(())
-}
-
-/// Remove PID file.
-pub fn remove_pid_file() {
-    let _ = std::fs::remove_file(pid_file_path());
-}
-
-/// Remove socket file.
-pub fn remove_socket_file() {
-    let _ = std::fs::remove_file(socket_path());
-}
-
-/// Send stop signal to a running daemon via Unix socket.
-pub fn send_stop() -> Result<()> {
-    let sock_path = socket_path();
-    if !sock_path.exists() {
-        // Fallback: try SIGTERM via PID file
-        let pid_path = pid_file_path();
-        if pid_path.exists() {
-            let pid_str = std::fs::read_to_string(&pid_path)?;
-            let pid: i32 = pid_str.trim().parse()?;
-            unsafe {
-                libc::kill(pid, libc::SIGTERM);
-            }
-            tracing::info!("Sent SIGTERM to PID {}", pid);
-            return Ok(());
-        }
-        anyhow::bail!("No running daemon found (no socket or PID file)");
-    }
-
-    let mut stream = std::os::unix::net::UnixStream::connect(&sock_path)
-        .context("Failed to connect to daemon socket")?;
-    stream
-        .write_all(b"stop\n")
-        .context("Failed to send stop command")?;
-
-    let mut reader = std::io::BufReader::new(&stream);
-    let mut response = String::new();
-    reader.read_line(&mut response)?;
-    println!("{}", response.trim());
-    Ok(())
-}
-
-/// Query daemon status via Unix socket.
-pub fn query_status() -> Result<String> {
-    let sock_path = socket_path();
-    if !sock_path.exists() {
-        if is_daemon_running() {
-            return Ok("Daemon running (no socket available for status query)".into());
-        }
-        return Ok("No daemon running".into());
-    }
-
-    let mut stream = std::os::unix::net::UnixStream::connect(&sock_path)
-        .context("Failed to connect to daemon socket")?;
-    stream
-        .write_all(b"status\n")
-        .context("Failed to send status command")?;
-
-    let mut reader = std::io::BufReader::new(&stream);
-    let mut response = String::new();
-    reader.read_line(&mut response)?;
-    Ok(response)
-}
-
-/// Start the IPC server (Unix socket) in the background.
-pub async fn start_ipc_server(
-    shutdown_tx: watch::Sender<bool>,
-) -> Result<()> {
-    let sock_path = socket_path();
-    // Remove stale socket
-    let _ = std::fs::remove_file(&sock_path);
-
-    let listener = tokio::net::UnixListener::bind(&sock_path)
-        .context("Failed to bind IPC socket")?;
-
-    let mut shutdown_rx = shutdown_tx.subscribe();
-
-    tracing::info!("IPC server listening on {}", sock_path.display());
-
-    loop {
-        tokio::select! {
-            result = listener.accept() => {
-                match result {
-                    Ok((stream, _)) => {
-                        let shutdown_tx = shutdown_tx.clone();
-                        tokio::spawn(async move {
-                            handle_ipc_client(stream, shutdown_tx).await;
-                        });
-                    }
-                    Err(e) => {
-                        tracing::warn!("IPC accept error: {}", e);
-                    }
-                }
-            }
-            _ = shutdown_rx.changed() => {
-                tracing::info!("IPC server shutting down");
-                break;
-            }
-        }
-    }
-    Ok(())
-}
-
-async fn handle_ipc_client(
-    stream: tokio::net::UnixStream,
-    shutdown_tx: watch::Sender<bool>,
-) {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-    let (reader, mut writer) = stream.into_split();
-    let mut reader = BufReader::new(reader);
-    let mut line = String::new();
-
-    if reader.read_line(&mut line).await.is_err() {
-        return;
-    }
-
-    let cmd = line.trim();
-    match cmd {
-        "stop" => {
-            let _ = writer.write_all(b"Stopping daemon\n").await;
-            let _ = shutdown_tx.send(true);
-        }
-        "status" => {
-            let _ = writer.write_all(b"Running\n").await;
-        }
-        _ => {
-            let _ = writer
-                .write_all(format!("Unknown command: {}\n", cmd).as_bytes())
-                .await;
-        }
-    }
-}

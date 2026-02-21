@@ -4377,7 +4377,12 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
     }
     drawing_area.add_controller(scroll_ctrl);
 
-    vbox.append(&drawing_area);
+    // Wrap drawing area in an overlay for floating Agent controls
+    let drawing_overlay = gtk4::Overlay::new();
+    drawing_overlay.set_child(Some(&drawing_area));
+    drawing_overlay.set_vexpand(true);
+    drawing_overlay.set_hexpand(true);
+    vbox.append(&drawing_overlay);
 
     // --- Single toolbar ---
     let toolbar = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
@@ -4511,6 +4516,180 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
     scalar_popover.set_child(Some(&scalar_pop_box));
     scalar_menu_btn.set_popover(Some(&scalar_popover));
 
+    // --- Model management dropup (Agent mode only) ---
+    let model_menu_btn = gtk4::MenuButton::new();
+    model_menu_btn.set_direction(gtk4::ArrowType::Up);
+    model_menu_btn.set_tooltip_text(Some("Brain model management"));
+    model_menu_btn.set_visible(false); // hidden unless in Agent mode
+    {
+        let cfg = crate::config::Config::load(PathBuf::from("config.toml")).unwrap_or_default();
+        let p = std::path::Path::new(&cfg.brain.model_path);
+        let label = p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| cfg.brain.model_path.clone());
+        model_menu_btn.set_label(&label);
+    }
+    let model_popover = gtk4::Popover::new();
+    model_popover.set_position(gtk4::PositionType::Top);
+    let model_pop_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    model_pop_box.set_margin_start(6);
+    model_pop_box.set_margin_end(6);
+    model_pop_box.set_margin_top(6);
+    model_pop_box.set_margin_bottom(6);
+
+    // Helper: populate the model list box from models/ directory
+    let model_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    model_pop_box.append(&model_list_box);
+
+    let new_model_btn = gtk4::Button::with_label("New Model");
+    new_model_btn.set_tooltip_text(Some("Create a new model entry"));
+    model_pop_box.append(&new_model_btn);
+
+    model_popover.set_child(Some(&model_pop_box));
+    model_menu_btn.set_popover(Some(&model_popover));
+
+    // Repopulate model list each time the popover opens
+    {
+        let model_list_box = model_list_box.clone();
+        let model_menu_btn_ref = model_menu_btn.clone();
+        let model_popover_ref = model_popover.clone();
+        let window_ref = window.clone();
+        model_popover.connect_show(move |_popover| {
+            // Clear previous children
+            while let Some(child) = model_list_box.first_child() {
+                model_list_box.remove(&child);
+            }
+            // Scan models/brains/ directory for agent *.safetensors files
+            let brains_dir = std::path::Path::new("models/brains");
+            let _ = std::fs::create_dir_all(brains_dir);
+            let mut entries: Vec<PathBuf> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(brains_dir) {
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    if path.extension().map(|e| e == "safetensors").unwrap_or(false) {
+                        entries.push(path);
+                    }
+                }
+            }
+            entries.sort();
+
+            // Current model path from config
+            let current_model = crate::config::Config::load(PathBuf::from("config.toml"))
+                .map(|c| c.brain.model_path.clone())
+                .unwrap_or_default();
+
+            for entry_path in entries {
+                let fname = entry_path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+
+                let select_btn = gtk4::Button::with_label(&fname);
+                select_btn.set_hexpand(true);
+                if entry_path.to_string_lossy() == current_model || format!("{}", entry_path.display()) == current_model {
+                    select_btn.add_css_class("suggested-action");
+                }
+                let delete_btn = gtk4::Button::with_label("\u{00d7}");
+                delete_btn.set_tooltip_text(Some("Delete this model file"));
+
+                row.append(&select_btn);
+                row.append(&delete_btn);
+                model_list_box.append(&row);
+
+                // Select handler
+                {
+                    let entry_path = entry_path.clone();
+                    let menu_btn = model_menu_btn_ref.clone();
+                    let popover = model_popover_ref.clone();
+                    let fname = fname.clone();
+                    select_btn.connect_clicked(move |_| {
+                        if let Ok(mut cfg) = crate::config::Config::load(PathBuf::from("config.toml")) {
+                            cfg.brain.model_path = format!("{}", entry_path.display());
+                            if let Err(e) = cfg.save("config.toml") {
+                                tracing::warn!("Failed to save model selection: {:#}", e);
+                            }
+                        }
+                        menu_btn.set_label(&fname);
+                        popover.popdown();
+                    });
+                }
+
+                // Delete handler with confirmation
+                {
+                    let entry_path = entry_path.clone();
+                    let window_ref = window_ref.clone();
+                    let popover = model_popover_ref.clone();
+                    delete_btn.connect_clicked(move |_| {
+                        let fname = entry_path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        #[allow(deprecated)]
+                        let confirm = gtk4::MessageDialog::new(
+                            Some(&window_ref),
+                            gtk4::DialogFlags::MODAL | gtk4::DialogFlags::DESTROY_WITH_PARENT,
+                            gtk4::MessageType::Warning,
+                            gtk4::ButtonsType::YesNo,
+                            &format!("Delete model '{}'?\n\nThis cannot be undone.", fname),
+                        );
+                        let entry_path = entry_path.clone();
+                        let popover = popover.clone();
+                        #[allow(deprecated)]
+                        confirm.connect_response(move |dlg, resp| {
+                            if resp == gtk4::ResponseType::Yes {
+                                if let Err(e) = std::fs::remove_file(&entry_path) {
+                                    tracing::warn!("Failed to delete model file: {:#}", e);
+                                }
+                                // Close popover so it refreshes on next open
+                                popover.popdown();
+                            }
+                            dlg.close();
+                        });
+                        confirm.show();
+                    });
+                }
+            }
+        });
+    }
+
+    // New Model button handler
+    {
+        let model_menu_btn_ref = model_menu_btn.clone();
+        let model_popover_ref = model_popover.clone();
+        new_model_btn.connect_clicked(move |_| {
+            // Add an entry row with a text field inline
+            let parent_box = model_pop_box.clone();
+            let entry = gtk4::Entry::new();
+            entry.set_placeholder_text(Some("model_name.safetensors"));
+            let confirm_btn = gtk4::Button::with_label("Create");
+            let inline_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+            inline_box.append(&entry);
+            inline_box.append(&confirm_btn);
+            // Insert before the New Model button
+            parent_box.insert_child_after(&inline_box, Some(&model_list_box));
+
+            let menu_btn = model_menu_btn_ref.clone();
+            let popover = model_popover_ref.clone();
+            let inline_box_ref = inline_box.clone();
+            let parent_box_ref = parent_box.clone();
+            confirm_btn.connect_clicked(move |_| {
+                let name = entry.text().to_string().trim().to_string();
+                if name.is_empty() {
+                    parent_box_ref.remove(&inline_box_ref);
+                    return;
+                }
+                let name = if name.ends_with(".safetensors") {
+                    name
+                } else {
+                    format!("{}.safetensors", name)
+                };
+                let model_path = format!("models/brains/{}", name);
+                if let Ok(mut cfg) = crate::config::Config::load(PathBuf::from("config.toml")) {
+                    cfg.brain.model_path = model_path;
+                    if let Err(e) = cfg.save("config.toml") {
+                        tracing::warn!("Failed to save new model path: {:#}", e);
+                    }
+                }
+                menu_btn.set_label(&name);
+                parent_box_ref.remove(&inline_box_ref);
+                popover.popdown();
+            });
+        });
+    }
+
     // --- Profiler collect toggle (replaces Collect dialog in profiler mode) ---
     let profiler_collect_btn = gtk4::ToggleButton::with_label("Collect");
     profiler_collect_btn.set_tooltip_text(Some("Toggle stream capture of 20x256 profile images"));
@@ -4565,6 +4744,7 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
     toolbar.append(&collect_btn);
     toolbar.append(&profiler_collect_btn);
     toolbar.append(&scalar_menu_btn);
+    toolbar.append(&model_menu_btn);
 
     // Center group (expands to fill middle)
     let center_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
@@ -4581,6 +4761,69 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
     toolbar.append(&training_btn);
     toolbar.append(&close_app_btn);
     vbox.append(&toolbar);
+
+    // --- Agent mode controls: floating over drawing area at Live Stats position ---
+    // Wrapper splits into left spacer (50%) + right controls (50%) to match
+    // the draw_agent_page layout where Live Stats starts at width/2 + 20px.
+    let agent_controls_wrapper = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    agent_controls_wrapper.set_valign(gtk4::Align::Start);
+    agent_controls_wrapper.set_margin_top(160);
+    agent_controls_wrapper.set_visible(false);
+
+    let agent_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    agent_spacer.set_hexpand(true);
+    agent_controls_wrapper.append(&agent_spacer);
+
+    let agent_controls = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    agent_controls.set_hexpand(true);
+    agent_controls.set_margin_start(20); // match Live Stats pad
+    agent_controls.set_margin_end(20);
+    agent_controls_wrapper.append(&agent_controls);
+
+    // Style to match the dark Agent page
+    let controls_css = gtk4::CssProvider::new();
+    controls_css.load_from_data(
+        ".agent-controls { background: transparent; } \
+         .agent-controls label { color: rgba(153,153,179,1); font-family: monospace; font-size: 13px; } \
+         .agent-controls scale { min-height: 14px; } \
+         .agent-controls scale trough { min-height: 6px; background: rgba(60,60,70,0.8); } \
+         .agent-controls scale highlight { background: rgba(100,130,170,0.9); } \
+         .agent-controls scale slider { min-width: 12px; min-height: 12px; background: rgba(200,200,220,0.9); }"
+    );
+    gtk4::style_context_add_provider_for_display(
+        &gtk4::prelude::WidgetExt::display(&drawing_area),
+        &controls_css,
+        gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+    );
+    agent_controls.add_css_class("agent-controls");
+
+    // Recast timeout slider
+    {
+        let ctrl_cfg = crate::config::Config::load(PathBuf::from("config.toml"))
+            .map(|c| c.controller)
+            .unwrap_or_default();
+
+        let label = gtk4::Label::new(Some("Recast timeout (s)"));
+        label.set_halign(gtk4::Align::Start);
+        label.set_tooltip_text(Some("Seconds to wait for a bite before recasting"));
+        let scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.0, 60.0, 0.1);
+        scale.set_value(ctrl_cfg.waiting_for_bite_timeout as f64);
+        scale.set_draw_value(true);
+        scale.set_value_pos(gtk4::PositionType::Right);
+
+        scale.connect_value_changed(move |s| {
+            let val = s.value() as f32;
+            if let Ok(mut cfg) = crate::config::Config::load(PathBuf::from("config.toml")) {
+                cfg.controller.waiting_for_bite_timeout = val;
+                let _ = cfg.save(PathBuf::from("config.toml"));
+            }
+        });
+
+        agent_controls.append(&label);
+        agent_controls.append(&scale);
+    }
+
+    drawing_overlay.add_overlay(&agent_controls_wrapper);
 
     // Shared profiler capture flag + sender (accessible from pipeline thread)
     let profiler_capture_flag: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
@@ -5106,6 +5349,8 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
         let update_ui = update_ui.clone();
         let mode_menu_btn = mode_menu_btn.clone();
         let scalar_menu_btn = scalar_menu_btn.clone();
+        let model_menu_btn = model_menu_btn.clone();
+        let agent_controls = agent_controls_wrapper.clone();
         let collect_btn = collect_btn.clone();
         let profiler_collect_btn = profiler_collect_btn.clone();
         let training_btn = training_btn.clone();
@@ -5160,6 +5405,8 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                 TrainingMode::Detector => {
                     mode_menu_btn.set_label("Detector");
                     scalar_menu_btn.set_visible(false);
+                    model_menu_btn.set_visible(false);
+                    agent_controls.set_visible(false);
                     collect_btn.set_visible(true);
                     profiler_collect_btn.set_visible(false);
                     training_btn.set_visible(true);
@@ -5172,6 +5419,8 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                 TrainingMode::Profiler => {
                     mode_menu_btn.set_label("Profiler");
                     scalar_menu_btn.set_visible(true);
+                    model_menu_btn.set_visible(false);
+                    agent_controls.set_visible(false);
                     collect_btn.set_visible(false);
                     profiler_collect_btn.set_visible(true);
                     training_btn.set_visible(true);
@@ -5184,6 +5433,8 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                 TrainingMode::Agent => {
                     mode_menu_btn.set_label("Agent");
                     scalar_menu_btn.set_visible(false);
+                    model_menu_btn.set_visible(true);
+                    agent_controls.set_visible(true);
                     collect_btn.set_visible(false);
                     profiler_collect_btn.set_visible(false);
                     training_btn.set_visible(false);
@@ -5225,12 +5476,23 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
         });
     }
 
-    // Apply initial mode UI state from persisted config
+    // Apply initial mode UI state from persisted config.
+    // Can't use switch_mode() here because it early-returns if mode == mode.
     {
         let st = state.borrow();
-        match st.training_mode {
+        let mode = st.training_mode;
+        match mode {
             TrainingMode::Detector => {
                 mode_menu_btn.set_label("Detector");
+                scalar_menu_btn.set_visible(false);
+                collect_btn.set_visible(true);
+                profiler_collect_btn.set_visible(false);
+                training_btn.set_visible(true);
+                image_menu_btn.set_visible(true);
+                status_label.set_visible(true);
+                ccw_label.set_visible(true);
+                prev_btn.set_visible(true);
+                next_btn.set_visible(true);
             }
             TrainingMode::Profiler => {
                 mode_menu_btn.set_label("Profiler");
@@ -5238,10 +5500,20 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                 scalar_menu_btn.set_label(st.profiler.active_scalar.label());
                 collect_btn.set_visible(false);
                 profiler_collect_btn.set_visible(true);
+                training_btn.set_visible(true);
+                image_menu_btn.set_visible(true);
+                status_label.set_visible(true);
+                ccw_label.set_visible(true);
+                prev_btn.set_visible(true);
+                next_btn.set_visible(true);
             }
             TrainingMode::Agent => {
                 mode_menu_btn.set_label("Agent");
+                model_menu_btn.set_visible(true);
+                agent_controls_wrapper.set_visible(true);
+                scalar_menu_btn.set_visible(false);
                 collect_btn.set_visible(false);
+                profiler_collect_btn.set_visible(false);
                 training_btn.set_visible(false);
                 image_menu_btn.set_visible(false);
                 status_label.set_visible(false);
@@ -6177,12 +6449,11 @@ fn draw_agent_page(cr: &cairo::Context, width: f64, height: f64, state: &Annotat
 
     let settings = [
         ("Learning rate", format!("{:.4}", training.learning_rate)),
-        ("EMA fast \u{03c4}", format!("{:.3}s", neural.ema_fast_tau)),
-        ("EMA medium \u{03c4}", format!("{:.3}s", neural.ema_medium_tau)),
-        ("EMA slow \u{03c4}", format!("{:.3}s", neural.ema_slow_tau)),
-        ("Train interval", format!("{} frames", neural.train_interval)),
+        ("Gamma", format!("{:.3}", neural.gamma)),
+        ("GAE lambda", format!("{:.3}", neural.gae_lambda)),
+        ("Clip epsilon", format!("{:.2}", neural.clip_epsilon)),
+        ("PPO epochs", format!("{}", neural.ppo_epochs)),
         ("Override weight", format!("{:.1}", training.human_override_weight)),
-        ("Replay buffer", format!("{}", training.replay_buffer_capacity)),
         ("Batch size", format!("{}", training.batch_size)),
         ("Save interval", format!("{}s", neural.save_interval_secs)),
         ("Hidden layers", format!("{} \u{2192} {}", neural.hidden1, neural.hidden2)),

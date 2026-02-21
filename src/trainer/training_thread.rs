@@ -1,1 +1,0 @@
-//! Background training thread.

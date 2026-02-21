@@ -26,26 +26,14 @@ impl std::fmt::Display for FishingPhase {
 
 /// Actions the controller can take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum Action {
     Press,
     Release,
 }
 
 /// Input signals from the vision pipeline.
-#[allow(dead_code)]
 pub struct VisionSignals {
     pub bite_detected: bool,
     pub skill_check_active: bool,
-    pub bar_position: Option<f32>,
-    pub dot_position: Option<f32>,
     pub progress: Option<f32>,
-}
-
-/// Transition result from a state update.
-#[allow(dead_code)]
-pub struct StateTransition {
-    pub new_phase: FishingPhase,
-    pub action: Option<Action>,
-    pub reason: &'static str,
 }

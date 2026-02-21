@@ -5,21 +5,9 @@
 //! element analysis, and ROI tracking into a single [`VisionPipeline`] that
 //! processes one captured frame at a time and returns a [`VisionResult`].
 
-#[allow(dead_code)]
 pub mod bite;
-#[allow(dead_code)]
-pub mod color;
-#[allow(dead_code)]
-pub mod edges;
-#[allow(dead_code)]
-pub mod line_detect;
-#[allow(dead_code)]
 pub mod perspective;
-#[allow(dead_code)]
-pub mod radial_symmetry;
-#[allow(dead_code)]
 pub mod shapes;
-#[allow(dead_code)]
 pub mod tracker;
 pub mod detector;
 
@@ -59,7 +47,6 @@ pub struct VisionResult {
 /// Positions are normalised to `[0.0, 1.0]` where `0.0` is the bottom of the
 /// respective gauge and `1.0` is the top.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct SkillCheckState {
     /// Player bar top edge (0.0 = bottom, 1.0 = top). Clamped to [0,1].
     pub bar_top: f32,
@@ -69,19 +56,12 @@ pub struct SkillCheckState {
     pub bar_bottom: f32,
     /// Smoothed velocity of the player bar center (units per second).
     pub bar_velocity: f32,
-    /// Smoothed acceleration of the player bar center (units per second^2).
-    pub bar_acceleration: f32,
     /// Fish dot position (0.0 = bottom, 1.0 = top).
     pub dot_position: f32,
     /// Smoothed velocity of the fish dot (units per second).
     pub dot_velocity: f32,
-    /// Smoothed acceleration of the fish dot (units per second^2).
-    pub dot_acceleration: f32,
     /// Progress gauge fill level (0.0 = empty, 1.0 = full).
     pub progress: f32,
-    /// Timestamp of this observation (relative to pipeline start or an
-    /// externally supplied epoch).
-    pub timestamp: Duration,
 
     // -- Debug data for overlay column strip visualization --
     /// Per-row RGB from skill bar center column strip.
@@ -111,8 +91,6 @@ pub struct SkillCheckState {
 /// diagnostics. Construct with [`VisionPipeline::new`] and feed frames via
 /// [`VisionPipeline::process_frame`].
 pub struct VisionPipeline {
-    #[allow(dead_code)]
-    config: VisionConfig,
     tracker: tracker::SkillCheckTracker,
     frame_count: u64,
     detector: Option<detector::YoloDetector>,
@@ -189,7 +167,6 @@ impl VisionPipeline {
         };
 
         Self {
-            config,
             tracker,
             frame_count: 0,
             detector,
@@ -419,12 +396,9 @@ impl VisionPipeline {
                 bar_position: smoothed_bar,
                 bar_bottom: bb.clamp(0.0, 1.0),
                 bar_velocity: self.tracker.bar_motion.velocity(),
-                bar_acceleration: self.tracker.bar_motion.acceleration(),
                 dot_position: smoothed_dot,
                 dot_velocity: self.tracker.dot_motion.velocity(),
-                dot_acceleration: self.tracker.dot_motion.acceleration(),
                 progress: progress.unwrap_or(0.0),
-                timestamp,
                 debug_skill_strip: el.as_ref().map_or_else(Vec::new, |e| e.debug_skill_strip.clone()),
                 debug_progress_strip: el.as_ref().map_or_else(Vec::new, |e| e.debug_progress_strip.clone()),
                 debug_skill_bar_top_row: el.as_ref().map_or(0, |e| e.skill_bar_top_row),

@@ -27,13 +27,6 @@ impl InputClient {
         Ok(())
     }
 
-    pub fn click(&mut self) -> Result<()> {
-        self.press()?;
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        self.release()?;
-        Ok(())
-    }
-
     pub fn is_pressed(&self) -> bool {
         self.is_pressed
     }

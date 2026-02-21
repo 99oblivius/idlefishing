@@ -440,7 +440,6 @@ impl YoloDetector {
         if let Some(bite) = best_bite {
             let [cx, cy, w, h] = bite.bbox;
             result.bite = Some(BiteDetection {
-                detected: true,
                 confidence: bite.confidence,
                 center_x: cx as u32,
                 center_y: cy as u32,

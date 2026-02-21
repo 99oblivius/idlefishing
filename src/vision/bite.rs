@@ -6,10 +6,7 @@
 
 /// Result of bite detection for a single frame.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct BiteDetection {
-    /// Whether a bite indicator was detected with sufficient confidence.
-    pub detected: bool,
     /// Confidence score in [0.0, 1.0].
     pub confidence: f32,
     /// X coordinate of the detected indicator centre in the input frame.

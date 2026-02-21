@@ -11,7 +11,6 @@ pub trait FrameSource: Send {
 
     /// Signal the capture backend to stop.  Called before dropping to unblock
     /// any pending `next_frame()` call.  Default implementation does nothing.
-    #[allow(dead_code)]
     fn signal_shutdown(&mut self) {}
 }
 
@@ -41,9 +40,3 @@ pub async fn create_capture(config: &crate::config::CaptureConfig) -> Result<Box
     }
 }
 
-/// Create capture synchronously (grim only, for test commands).
-#[allow(dead_code)]
-pub fn create_capture_sync(config: &crate::config::CaptureConfig) -> Result<Box<dyn FrameSource>> {
-    tracing::info!("Using grim capture backend (sync)");
-    Ok(Box::new(grim::GrimCapture::new(config)?))
-}

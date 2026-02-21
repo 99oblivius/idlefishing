@@ -6,9 +6,13 @@ use std::time::Duration;
 /// Region of Interest for focused processing
 #[derive(Debug, Clone)]
 pub struct Roi {
+    #[allow(dead_code)]
     pub x: u32,
+    #[allow(dead_code)]
     pub y: u32,
+    #[allow(dead_code)]
     pub width: u32,
+    #[allow(dead_code)]
     pub height: u32,
 }
 
@@ -97,6 +101,7 @@ impl RoiTracker {
     }
 
     /// Force reset to full-frame scan
+    #[allow(dead_code)]
     pub fn reset(&mut self) {
         self.current_roi = None;
         self.loss_counter = 0;
@@ -196,6 +201,7 @@ impl MotionEstimator {
     }
 
     /// Get current smoothed acceleration estimate
+    #[allow(dead_code)]
     pub fn acceleration(&self) -> f32 {
         self.acceleration
     }
@@ -206,6 +212,7 @@ impl MotionEstimator {
     }
 
     /// Get the last known position
+    #[allow(dead_code)]
     pub fn last_position(&self) -> Option<f32> {
         self.history.back().map(|(pos, _)| *pos)
     }
@@ -303,11 +310,13 @@ impl SkillCheckTracker {
     }
 
     /// Get the current ROI for the next frame
+    #[allow(dead_code)]
     pub fn get_roi(&self) -> Option<&Roi> {
         self.roi_tracker.current_roi.as_ref()
     }
 
     /// Check if we're actively tracking the skill check
+    #[allow(dead_code)]
     pub fn is_tracking(&self) -> bool {
         self.roi_tracker.is_locked()
             || self.bar_motion.last_position().is_some()
@@ -315,6 +324,7 @@ impl SkillCheckTracker {
     }
 
     /// Reset all tracking state
+    #[allow(dead_code)]
     pub fn reset(&mut self) {
         self.roi_tracker.reset();
         self.bar_motion.reset();

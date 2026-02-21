@@ -4,7 +4,7 @@
 //! [`render`], which is called from the GTK4 `DrawingArea` draw callback.
 
 use super::{DebugStrip, DetectedShape, OverlayState};
-use cairo::{Context, Format, ImageSurface};
+use cairo::Context;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -13,17 +13,11 @@ use cairo::{Context, Format, ImageSurface};
 const TEXT_FONT: &str = "monospace";
 const PANEL_BG: (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.70);
 const PANEL_FG: (f64, f64, f64, f64) = (1.0, 1.0, 1.0, 1.0);
-const BAR_COLOR: (f64, f64, f64, f64) = (0.2, 0.6, 1.0, 0.9);
-const DOT_COLOR: (f64, f64, f64, f64) = (1.0, 0.3, 0.3, 0.9);
-const VELOCITY_COLOR: (f64, f64, f64, f64) = (1.0, 1.0, 0.2, 0.8);
 const GAUGE_BG: (f64, f64, f64, f64) = (0.2, 0.2, 0.2, 0.7);
 const GAUGE_FG: (f64, f64, f64, f64) = (0.1, 0.9, 0.3, 0.9);
 
 const INFO_FONT_SIZE: f64 = 13.0;
 const LABEL_FONT_SIZE: f64 = 10.0;
-const PADDING: f64 = 6.0;
-const MARKER_RADIUS: f64 = 6.0;
-const ARROW_SCALE: f64 = 30.0;
 const GAUGE_HEIGHT: f64 = 14.0;
 
 // ---------------------------------------------------------------------------
@@ -88,20 +82,17 @@ pub fn render(cr: &Context, width: f64, height: f64, state: &OverlayState) {
     }
 
     // Debug column strips to the right of status bar
-    let mut strips_right_edge = 140.0;
     if !state.debug_strips.is_empty() {
-        let strip_x = 140.0; // right of the status/gauge area
-        let strip_y = height - 24.0; // bottom-aligned with status
+        let strip_x = 140.0;
+        let strip_y = height - 24.0;
         draw_debug_strips(cr, strip_x, strip_y, &state.debug_strips);
-        // Estimate right edge: each strip ~50px wide + gap
-        strips_right_edge = strip_x + state.debug_strips.len() as f64 * 70.0;
     }
 
     // Brain debug: stats text + network activation diagram
     if let Some(ref debug) = state.brain_debug {
         draw_brain_stats(cr, 8.0, height - 90.0, debug, state);
-        // Position diagram above the brain stats lines (~height - 112)
-        draw_network_diagram(cr, strips_right_edge + 10.0, height - 114.0, debug);
+        // Network diagram: top-left corner
+        draw_network_diagram(cr, 4.0, 4.0, debug);
     }
 }
 
@@ -144,58 +135,6 @@ fn draw_text_with_bg(cr: &Context, x: f64, y: f64, text: &str, size: f64) {
     let _ = cr.show_text(text);
 }
 
-// ---------------------------------------------------------------------------
-// Frame thumbnail
-// ---------------------------------------------------------------------------
-
-/// Convert an `image::RgbImage` to a Cairo `ImageSurface` and draw it scaled
-/// to fit within `width x height`, centred.
-pub fn draw_frame_thumbnail(cr: &Context, frame: &image::RgbImage, width: f64, height: f64) {
-    let fw = frame.width() as i32;
-    let fh = frame.height() as i32;
-
-    // Build an ARGB32 surface from the RGB data.
-    let mut surface = match ImageSurface::create(Format::ARgb32, fw, fh) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-
-    let stride = surface.stride() as usize;
-    {
-        let mut data = match surface.data() {
-            Ok(d) => d,
-            Err(_) => return,
-        };
-        let src = frame.as_raw();
-
-        for y in 0..fh as usize {
-            for x in 0..fw as usize {
-                let si = (y * fw as usize + x) * 3;
-                let di = y * stride + x * 4;
-                // Cairo ARGB32 is stored as native-endian u32.
-                // On little-endian: B G R A in memory.
-                data[di] = src[si + 2]; // B
-                data[di + 1] = src[si + 1]; // G
-                data[di + 2] = src[si]; // R
-                data[di + 3] = 255; // A
-            }
-        }
-    }
-
-    // Scale to fit
-    let scale = (width / fw as f64).min(height / fh as f64);
-    let ox = (width - fw as f64 * scale) / 2.0;
-    let oy = (height - fh as f64 * scale) / 2.0;
-
-    cr.save().ok();
-    cr.translate(ox, oy);
-    cr.scale(scale, scale);
-    cr.set_source_surface(&surface, 0.0, 0.0).ok();
-    // Use nearest-neighbour for crisp pixels when zoomed out.
-    cr.source().set_filter(cairo::Filter::Bilinear);
-    let _ = cr.paint();
-    cr.restore().ok();
-}
 
 // ---------------------------------------------------------------------------
 // Shape drawing
@@ -238,109 +177,9 @@ pub fn draw_detected_shapes(
 }
 
 // ---------------------------------------------------------------------------
-// Position markers & velocity arrows
-// ---------------------------------------------------------------------------
-
-/// Draw a small filled circle with a label.
-fn draw_marker(cr: &Context, x: f64, y: f64, color: (f64, f64, f64, f64), label: &str) {
-    cr.set_source_rgba(color.0, color.1, color.2, color.3);
-    cr.arc(x, y, MARKER_RADIUS, 0.0, std::f64::consts::TAU);
-    let _ = cr.fill();
-
-    // Outline
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.8);
-    cr.set_line_width(1.5);
-    cr.arc(x, y, MARKER_RADIUS, 0.0, std::f64::consts::TAU);
-    let _ = cr.stroke();
-
-    draw_text_with_bg(
-        cr,
-        x + MARKER_RADIUS + 2.0,
-        y - LABEL_FONT_SIZE / 2.0,
-        label,
-        LABEL_FONT_SIZE,
-    );
-}
-
-/// Draw a velocity arrow from (`x`, `y`) with the given velocity components.
-fn draw_arrow(cr: &Context, x: f64, y: f64, vx: f64, vy: f64, color: (f64, f64, f64, f64)) {
-    let len = (vx * vx + vy * vy).sqrt();
-    if len < 0.5 {
-        return; // too small to draw
-    }
-
-    let ex = x + vx * ARROW_SCALE;
-    let ey = y + vy * ARROW_SCALE;
-
-    cr.set_source_rgba(color.0, color.1, color.2, color.3);
-    cr.set_line_width(2.0);
-    cr.move_to(x, y);
-    cr.line_to(ex, ey);
-    let _ = cr.stroke();
-
-    // Arrowhead
-    let angle = vy.atan2(vx);
-    let head_len = 8.0;
-    let spread = 0.45; // radians
-
-    cr.move_to(ex, ey);
-    cr.line_to(
-        ex - head_len * (angle - spread).cos(),
-        ey - head_len * (angle - spread).sin(),
-    );
-    cr.move_to(ex, ey);
-    cr.line_to(
-        ex - head_len * (angle + spread).cos(),
-        ey - head_len * (angle + spread).sin(),
-    );
-    let _ = cr.stroke();
-}
-
-// ---------------------------------------------------------------------------
 // State info panel
 // ---------------------------------------------------------------------------
 
-/// Draw the bottom info panel showing phase, FPS, latency, and a progress gauge.
-pub fn draw_state_info(cr: &Context, state: &OverlayState, x: f64, y: f64, width: f64) {
-    // Semi-transparent background
-    let panel_h = 86.0;
-    cr.set_source_rgba(PANEL_BG.0, PANEL_BG.1, PANEL_BG.2, PANEL_BG.3);
-    cr.rectangle(x, y, width, panel_h);
-    let _ = cr.fill();
-
-    let lx = x + PADDING;
-    let mut ly = y + PADDING;
-
-    // Line 1: phase
-    draw_text(cr, lx, ly, &format!("phase: {}", state.phase), INFO_FONT_SIZE);
-    ly += INFO_FONT_SIZE + 4.0;
-
-    // Line 2: FPS / latency
-    draw_text(
-        cr,
-        lx,
-        ly,
-        &format!("fps: {:.1}  latency: {:.1}ms", state.fps, state.latency_ms),
-        INFO_FONT_SIZE,
-    );
-    ly += INFO_FONT_SIZE + 4.0;
-
-    // Line 3: positions
-    draw_text(
-        cr,
-        lx,
-        ly,
-        &format!(
-            "bar({:.0},{:.0}) dot({:.0},{:.0})",
-            state.bar_x, state.bar_y, state.dot_x, state.dot_y
-        ),
-        INFO_FONT_SIZE,
-    );
-    ly += INFO_FONT_SIZE + 6.0;
-
-    // Progress gauge
-    draw_progress_gauge(cr, lx, ly, width - 2.0 * PADDING, GAUGE_HEIGHT, state.progress);
-}
 
 /// Draw a horizontal progress gauge.
 fn draw_progress_gauge(cr: &Context, x: f64, y: f64, width: f64, height: f64, progress: f32) {
@@ -520,24 +359,14 @@ fn draw_brain_stats(
     x: f64,
     y: f64,
     debug: &crate::brain::BrainDebugInfo,
-    state: &OverlayState,
+    #[allow(unused)] _state: &OverlayState,
 ) {
     let shadow_tag = if debug.shadow { " SHADOW" } else { "" };
-    let lines = [
-        format!(
-            "P={:.2} R={:+.2}{} | loss={:.4} step={}",
-            debug.prob, debug.reward, shadow_tag, debug.last_loss, debug.training_steps,
-        ),
-        format!(
-            "bar={:.3} vel={:.2} | fish={:.3} vel={:.2} | prog={:.0}%",
-            state.bar_y, state.dot_vy, state.dot_y, state.dot_vy, state.progress * 100.0,
-        ),
-    ];
-
-    let line_h = INFO_FONT_SIZE + 3.0;
-    for (i, line) in lines.iter().enumerate() {
-        draw_text_with_bg(cr, x, y - (lines.len() - 1 - i) as f64 * line_h, line, INFO_FONT_SIZE);
-    }
+    let line = format!(
+        "P={:.2} gap={:+.3}{} | loss={:.4} step={}",
+        debug.prob, debug.reward, shadow_tag, debug.last_loss, debug.training_steps,
+    );
+    draw_text_with_bg(cr, x, y, &line, INFO_FONT_SIZE);
 }
 
 /// Map an activation value to RGB: positive → red, negative → blue-green, zero → black.
@@ -554,12 +383,15 @@ fn activation_to_rgb(val: f32, max_abs: f32) -> (f64, f64, f64) {
     }
 }
 
-/// Draw the neural network as layers of colored nodes (input at bottom, output at top).
-/// Each node's color represents its activation value.
+/// Input feature names, matching the order in NeuralBrain::build_features.
+const INPUT_FEATURE_LABELS: &[&str] = &["gap", "dot_pos", "bar_pos", "bar_vel", "dot_vel"];
+
+/// Draw the neural network as vertical columns left-to-right (input → hidden → output)
+/// with input feature labels on the left. Positioned from top-left corner downward.
 fn draw_network_diagram(
     cr: &Context,
     base_x: f64,
-    base_y: f64, // bottom edge of diagram, grows upward
+    base_y: f64, // top edge of diagram, grows downward
     debug: &crate::brain::BrainDebugInfo,
 ) {
     if debug.activations.is_empty() {
@@ -567,57 +399,72 @@ fn draw_network_diagram(
     }
 
     let node_r = 2.5;
-    let node_spacing = 5.5; // center-to-center horizontal
-    let layer_spacing = 16.0; // vertical between layer centers
+    let node_v_spacing = 6.0;
+    let layer_h_spacing = 16.0;
+    let label_w = 38.0; // space for labels on the left
 
     let n_layers = debug.activations.len();
     let max_nodes = debug.activations.iter().map(|l| l.values.len()).max().unwrap_or(1);
-    let diagram_w = max_nodes as f64 * node_spacing;
-    let diagram_h = (n_layers.saturating_sub(1)) as f64 * layer_spacing + node_r * 2.0;
-
-    let top_y = base_y - diagram_h;
+    let diagram_h = (max_nodes.saturating_sub(1)) as f64 * node_v_spacing + node_r * 2.0;
+    let diagram_w = (n_layers.saturating_sub(1)) as f64 * layer_h_spacing + node_r * 2.0;
 
     // Background
     cr.set_source_rgba(0.0, 0.0, 0.0, 0.6);
     cr.rectangle(
-        base_x - 4.0,
-        top_y - LABEL_FONT_SIZE - 6.0,
-        diagram_w + 60.0,
-        diagram_h + LABEL_FONT_SIZE + 10.0,
+        base_x,
+        base_y,
+        label_w + diagram_w + 8.0,
+        diagram_h + 8.0,
     );
     let _ = cr.fill();
 
-    // Title
-    draw_text(cr, base_x, top_y - LABEL_FONT_SIZE - 2.0, "network", LABEL_FONT_SIZE);
+    let content_y = base_y + 4.0; // top padding
+    let nodes_x = base_x + label_w; // nodes start after labels
 
-    // Draw layers: index 0 = input = bottom, last = output = top
+    // Input feature labels on the left, aligned with input nodes
+    if let Some(input_layer) = debug.activations.first() {
+        let n = input_layer.values.len();
+        let col_h = (n.saturating_sub(1)) as f64 * node_v_spacing;
+        let y_start = content_y + (diagram_h - col_h) / 2.0;
+
+        cr.set_source_rgba(0.8, 0.8, 0.8, 0.9);
+        cr.select_font_face(TEXT_FONT, cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+        cr.set_font_size(8.0);
+
+        for (i, &label) in INPUT_FEATURE_LABELS.iter().enumerate() {
+            if i >= n { break; }
+            let cy = y_start + i as f64 * node_v_spacing;
+            // Right-align labels by measuring text width
+            if let Ok(extents) = cr.text_extents(label) {
+                cr.move_to(nodes_x - extents.width() - 4.0, cy + 3.0);
+            } else {
+                cr.move_to(nodes_x - 30.0, cy + 3.0);
+            }
+            let _ = cr.show_text(label);
+        }
+    }
+
+    // Draw layer columns left-to-right
     for (li, layer) in debug.activations.iter().enumerate() {
-        let y = base_y - node_r - li as f64 * layer_spacing;
-        let layer_w = layer.values.len() as f64 * node_spacing;
-        let x_offset = base_x + (diagram_w - layer_w) / 2.0;
+        let cx = nodes_x + node_r + li as f64 * layer_h_spacing;
+        let n = layer.values.len();
+        let col_h = (n.saturating_sub(1)) as f64 * node_v_spacing;
+        let y_start = content_y + (diagram_h - col_h) / 2.0;
 
         let max_abs = layer.values.iter().map(|v| v.abs()).fold(1e-6_f32, f32::max);
 
         for (ni, &val) in layer.values.iter().enumerate() {
-            let cx = x_offset + ni as f64 * node_spacing + node_spacing / 2.0;
+            let cy = y_start + ni as f64 * node_v_spacing;
             let (r, g, b) = activation_to_rgb(val, max_abs);
 
             cr.set_source_rgba(r, g, b, 1.0);
-            cr.arc(cx, y, node_r, 0.0, std::f64::consts::TAU);
+            cr.arc(cx, cy, node_r, 0.0, std::f64::consts::TAU);
             let _ = cr.fill();
 
-            // Subtle border
             cr.set_source_rgba(0.3, 0.3, 0.3, 0.4);
             cr.set_line_width(0.5);
-            cr.arc(cx, y, node_r, 0.0, std::f64::consts::TAU);
+            cr.arc(cx, cy, node_r, 0.0, std::f64::consts::TAU);
             let _ = cr.stroke();
         }
-
-        // Layer label to the right
-        cr.set_source_rgba(0.7, 0.7, 0.7, 0.8);
-        cr.select_font_face(TEXT_FONT, cairo::FontSlant::Normal, cairo::FontWeight::Normal);
-        cr.set_font_size(8.0);
-        cr.move_to(base_x + diagram_w + 4.0, y + 3.0);
-        let _ = cr.show_text(&layer.label);
     }
 }

@@ -2,7 +2,6 @@
 backend = "pipewire"
 restore_token = ""
 grim_output = ""
-target_fps = 60
 
 [vision]
 roi_padding = 0.20000000298023224
@@ -11,53 +10,42 @@ velocity_smoothing = 0.30000001192092896
 acceleration_smoothing = 0.30000001192092896
 model_path = "models/detector.onnx"
 detection_confidence = 0.25
-bite_confidence = 0.762499988079071
-bar_confidence = 0.3870967626571655
+bite_confidence = 0.7471774220466614
+bar_confidence = 0.29516127705574036
 model_input_size = 640
 bar_cnn_path = "models/bar_cnn.safetensors"
 
-[vision.color_hints]
-
 [controller]
-waiting_for_bite_timeout = 30.0
+waiting_for_bite_timeout = 3.0
 bite_detected_timeout = 2.0
 vision_loss_frames = 10
-caught_wait = 1.0
-lost_cooldown = 1.0
-
-[pid]
-kp = 2.0
-ki = 0.10000000149011612
-kd = 0.5
-threshold = 0.0
-anti_windup_limit = 1.0
+caught_wait = 0.5
+lost_cooldown = 0.5
 
 [overlay]
 enabled = true
-anchor = "top-right"
-width = 400
-height = 300
 window_title = "VRChat"
 
 [brain]
 active = "neural"
-model_path = "models/best.pt"
+model_path = "models/brains/agent.safetensors"
 
 [training]
-replay_buffer_capacity = 100000
 batch_size = 64
-learning_rate = 0.0010000000474974513
-training_steps_per_sync = 100
+learning_rate = 0.0003000000142492354
 human_override_weight = 3.0
 
 [neural]
-ema_fast_tau = 0.15000000596046448
-ema_medium_tau = 0.75
-ema_slow_tau = 3.0
-hidden1 = 48
-hidden2 = 24
-train_interval = 16
+hidden1 = 16
+hidden2 = 8
 save_interval_secs = 60
+gamma = 0.9900000095367432
+gae_lambda = 0.949999988079071
+clip_epsilon = 0.20000000298023224
+ppo_epochs = 4
+value_loss_coeff = 0.5
+entropy_coeff = 0.009999999776482582
+progress_reward_weight = 5.0
 
 [annotator]
 mode = "agent"
@@ -67,7 +55,7 @@ detector_patience = 60
 profiler_epochs = 1000
 profiler_learning_rate = 0.00020000000000000004
 profiler_batch_size = 16
-profiler_val_split = 0.09999999999999999
+profiler_val_split = 0.12
 profiler_patience = 80
 profiler_active_scalar = "fish"
 profiler_show_onion = false

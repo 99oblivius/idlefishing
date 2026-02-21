@@ -8,16 +8,11 @@ edition = "2021"
 ashpd = { version = "0.9", features = ["pipewire"] }
 pipewire = "0.8"
 
-# Image processing (pure Rust, no OpenCV)
+# Image processing
 image = "0.25"
-imageproc = "0.25"
-palette = "0.7"
 
 # Math
 nalgebra = "0.33"
-
-# OSC
-rosc = "0.10"
 
 # ML (optional - requires libtorch)
 tch = { version = "0.17", optional = true }
@@ -32,7 +27,7 @@ ort = { version = "2.0.0-rc.11", features = ["cuda"] }
 ndarray = "0.16"
 ndarray_017 = { package = "ndarray", version = "0.17" }
 
-# Input device (evdev) for training data collection
+# Input device (evdev) for human override detection
 evdev = "0.12"
 
 # Overlay
@@ -44,8 +39,7 @@ cairo-rs = "0.20"
 tokio = { version = "1", features = ["full"] }
 async-channel = "2"
 
-# CLI & Config
-clap = { version = "4", features = ["derive"] }
+# Config
 toml = "0.8"
 serde = { version = "1", features = ["derive"] }
 
@@ -62,11 +56,7 @@ rand = "0.8"
 # Time (for archive timestamps)
 chrono = "0.4"
 
-# System (daemon, signals)
-libc = "0.2"
-
-# Serialization (for training data)
-bincode = "1"
+# Serialization
 serde_json = "1"
 
 [features]
