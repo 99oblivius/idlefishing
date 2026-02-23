@@ -1,3 +1,5 @@
+//! Entry point: initializes tracing, preloads CUDA libraries, launches annotator UI.
+
 use std::path::PathBuf;
 
 mod annotator;

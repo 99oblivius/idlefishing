@@ -1,3 +1,5 @@
+//! Configuration types loaded from `config.toml` with serde defaults.
+
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -37,19 +39,9 @@ pub struct VisionConfig {
     pub roi_padding: f32,
     pub roi_loss_frames: u32,
 
-    // Velocity smoothing (EMA alpha) — legacy, ignored at runtime (kept for config compat)
-    #[serde(default)]
-    pub velocity_smoothing: f32,
-    #[serde(default)]
-    pub acceleration_smoothing: f32,
-
     // Smoothing level 0-100%. 0% = raw CNN output, 100% = maximum smoothing.
     #[serde(default = "default_smoothing")]
     pub smoothing: f32,
-
-    // Butterworth low-pass filter cutoff (Hz) — legacy, ignored at runtime (kept for config compat)
-    #[serde(default)]
-    pub filter_cutoff_hz: f32,
 
     // YOLO object detection
     /// Path to ONNX model file.
@@ -257,12 +249,6 @@ pub struct SimulationConfig {
     /// Unified noise level scaling factor (default 1.0). Scales all derivative noise proportionally.
     #[serde(default = "default_noise_level")]
     pub noise_level: f32,
-    /// Noise std on velocity signals — legacy, ignored at runtime (kept for config compat)
-    #[serde(default)]
-    pub velocity_noise: f32,
-    /// Noise std on acceleration signals — legacy, ignored at runtime (kept for config compat)
-    #[serde(default)]
-    pub acceleration_noise: f32,
     /// Noise std on progress reading
     pub progress_noise: f32,
     /// Temporal correlation 0.0=white noise, 0.95=very sticky
@@ -275,20 +261,6 @@ pub struct SimulationConfig {
     pub noise_quantization: f32,
     /// Probability of repeating previous detection (sticky frame)
     pub noise_sticky_prob: f32,
-    /// EMA alpha for position smoothing — legacy, ignored at runtime (kept for config compat)
-    #[serde(default)]
-    pub ema_position_alpha: f32,
-    /// EMA alpha for velocity smoothing — legacy, ignored at runtime
-    #[serde(default)]
-    pub ema_velocity_alpha: f32,
-    /// EMA alpha for acceleration smoothing — legacy, ignored at runtime
-    #[serde(default)]
-    pub ema_acceleration_alpha: f32,
-
-    /// Butterworth low-pass filter cutoff (Hz) — legacy, ignored at runtime (kept for config compat)
-    #[serde(default)]
-    pub filter_cutoff_hz: f32,
-
     // Reward shaping (pure progress-based, independent of raw inputs)
     /// Multiplier on positive progress delta per step
     pub reward_progress_gain: f32,
@@ -315,10 +287,10 @@ impl Default for SimulationConfig {
     fn default() -> Self {
         Self {
             // Physics values are per-second (scaled by dt = 1/fps in the sim)
-            gravity: 0.12,         // was 0.004/frame @ 30fps
-            thrust: 0.21,          // was 0.007/frame @ 30fps
-            damping: 1.5,          // was 0.05/frame @ 30fps
-            max_velocity: 1.2,     // was 0.04/frame @ 30fps
+            gravity: 0.12,
+            thrust: 0.21,
+            damping: 1.5,
+            max_velocity: 1.2,
             bounce: 0.3,
             fish_min_trip_secs: 0.5,
             fish_max_trip_secs: 3.0,
@@ -327,8 +299,8 @@ impl Default for SimulationConfig {
             fish_min_move: 0.05,
             fish_max_move: 0.9,
             bar_size: 0.25,
-            progress_gain: 0.09,   // was 0.003/frame @ 30fps
-            progress_drain: 0.03,  // was 0.001/frame @ 30fps
+            progress_gain: 0.09,
+            progress_drain: 0.03,
             catch_threshold: 0.95,
             num_episodes: 500,
             max_steps_per_episode: 1200, // 20s @ 60fps
@@ -338,18 +310,12 @@ impl Default for SimulationConfig {
             input_lag_frames: 2,
             observation_noise: 0.01,
             noise_level: 1.0,
-            velocity_noise: 0.0,
-            acceleration_noise: 0.0,
             progress_noise: 0.02,
             noise_correlation: 0.7,
             noise_spike_prob: 0.02,
             noise_spike_scale: 5.0,
             noise_quantization: 0.004,
             noise_sticky_prob: 0.05,
-            ema_position_alpha: 0.3,
-            ema_velocity_alpha: 0.15,
-            ema_acceleration_alpha: 0.10,
-            filter_cutoff_hz: 0.0,
             reward_progress_gain: 10.0,
             reward_progress_loss: 20.0,
             reward_catch_bonus: 5.0,
@@ -470,13 +436,8 @@ impl Default for VisionConfig {
             roi_padding: 0.2,
             roi_loss_frames: 10,
 
-            // Velocity smoothing (legacy)
-            velocity_smoothing: 0.15,
-            acceleration_smoothing: 0.10,
-
             // Smoothing
             smoothing: 50.0,
-            filter_cutoff_hz: 0.0,
 
             // YOLO
             model_path: String::new(),

@@ -1,3 +1,5 @@
+//! YOLO object detector using ONNX Runtime with optional CUDA acceleration.
+
 use anyhow::{anyhow, Result};
 use image::RgbImage;
 use nalgebra::Point2;

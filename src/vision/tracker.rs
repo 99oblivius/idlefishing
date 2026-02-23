@@ -239,6 +239,7 @@ pub struct SkillCheckTracker {
     pub bar_motion: MotionEstimator,
     pub dot_motion: MotionEstimator,
     pub progress_history: VecDeque<f32>,
+    max_history: usize,
 }
 
 impl SkillCheckTracker {
@@ -261,6 +262,7 @@ impl SkillCheckTracker {
                 assumed_fps,
             ),
             progress_history: VecDeque::with_capacity(max_history),
+            max_history,
         }
     }
 
@@ -299,7 +301,7 @@ impl SkillCheckTracker {
         if let Some(prog) = progress {
             self.progress_history.push_back(prog);
             // Maintain max history size (same as motion estimators)
-            while self.progress_history.len() > 30 {
+            while self.progress_history.len() > self.max_history {
                 self.progress_history.pop_front();
             }
         }
