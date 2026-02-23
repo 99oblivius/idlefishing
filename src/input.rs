@@ -16,14 +16,27 @@ impl InputClient {
     }
 
     pub fn press(&mut self) -> Result<()> {
+        if self.is_pressed { return Ok(()); }
+        tracing::info!(window = %self.window_id, "xdotool mousedown");
         self.xdotool(&["mousedown", "--window", &self.window_id, "1"])?;
         self.is_pressed = true;
         Ok(())
     }
 
     pub fn release(&mut self) -> Result<()> {
+        if !self.is_pressed { return Ok(()); }
+        tracing::info!(window = %self.window_id, "xdotool mouseup");
         self.xdotool(&["mouseup", "--window", &self.window_id, "1"])?;
         self.is_pressed = false;
+        Ok(())
+    }
+
+    /// Atomic click: press, hold 50ms, release.
+    /// Used for cast/hook/collect where the game needs a real click.
+    pub fn click(&mut self) -> Result<()> {
+        self.press()?;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        self.release()?;
         Ok(())
     }
 

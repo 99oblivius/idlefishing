@@ -44,6 +44,8 @@ pub async fn run_async(
     profiler_capture_flag: Arc<std::sync::atomic::AtomicBool>,
     profiler_capture_tx: Arc<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<ProfilerCaptureFrame>>>>,
     human_override_rx: Option<std::sync::mpsc::Receiver<bool>>,
+    pipeline_ready: Arc<std::sync::atomic::AtomicBool>,
+    agent_live: Arc<std::sync::Mutex<brain::AgentLiveData>>,
 ) -> Result<()> {
     // Start capture (async -- portal negotiation for PipeWire)
     let mut source = crate::capture::create_capture(&config.capture).await?;
@@ -72,7 +74,7 @@ pub async fn run_async(
         .context("Failed to spawn vision worker thread")?;
 
     // Create brain, controller, and mouse input client (only when brain is active)
-    let mut brain = brain::create_brain(&config, human_override_rx);
+    let mut brain = brain::create_brain(&config);
     let mut controller = brain.as_ref().map(|_| FishingController::new(config.controller.clone()));
     let win_title = config.overlay.window_title.clone();
     let mut input_client = if brain.is_some() {
@@ -90,6 +92,10 @@ pub async fn run_async(
         None
     };
 
+    // Signal that all components are initialized
+    pipeline_ready.store(true, std::sync::atomic::Ordering::Release);
+    tracing::info!("Pipeline ready: capture, vision, brain, input all initialized");
+
     // Run the game loop
     game_loop(
         config,
@@ -103,6 +109,8 @@ pub async fn run_async(
         &mut brain,
         &mut controller,
         &mut input_client,
+        human_override_rx,
+        agent_live,
     )
     .await
 }
@@ -195,6 +203,8 @@ async fn game_loop(
     brain: &mut Option<Box<dyn brain::Brain>>,
     controller: &mut Option<FishingController>,
     input_client: &mut Option<InputClient>,
+    human_override_rx: Option<std::sync::mpsc::Receiver<bool>>,
+    agent_live: Arc<std::sync::Mutex<brain::AgentLiveData>>,
 ) -> Result<()> {
     let start_time = Instant::now();
 
@@ -208,6 +218,9 @@ async fn game_loop(
     // Window geometry tracking (throttled to ~2Hz)
     let mut last_geom_query = Instant::now() - Duration::from_secs(1);
     let mut window_geom: Option<WindowGeometry> = None;
+
+    // Human override state: tracked locally, dispatched per-phase
+    let mut human_pressing = false;
 
     tracing::debug!("Game loop started (stream-driven)");
 
@@ -365,7 +378,14 @@ async fn game_loop(
             }
         }
 
-        // 6. Automation: controller + brain
+        // 6. Drain human override channel (fish button clicks)
+        if let Some(ref rx) = human_override_rx {
+            while let Ok(pressed) = rx.try_recv() {
+                human_pressing = pressed;
+            }
+        }
+
+        // 7. Automation: controller + brain + human override dispatch
         let mut ctrl_phase_str = String::new();
         let mut brain_name_str = String::new();
         let mut brain_action_str = String::new();
@@ -390,14 +410,25 @@ async fn game_loop(
             // Handle controller actions (cast/hook/collect + safety overrides)
             let mut ctrl_override = false;
             if let Some(action) = ctrl_action {
-                if let Some(ref mut client) = input_client {
+                // During SkillCheck shadow mode, human has full control — skip controller actions
+                let in_shadow = brain.as_ref().map_or(false, |b| b.is_shadow());
+                if cur_phase == FishingPhase::SkillCheck && in_shadow {
+                    tracing::debug!("Shadow mode: skipping controller action {:?}", action);
+                } else if let Some(ref mut client) = input_client {
                     tracing::debug!(phase = %cur_phase, ?action, "Controller action");
                     match action {
                         crate::controller::states::Action::Press => {
-                            let _ = client.press();
+                            if cur_phase == FishingPhase::SkillCheck {
+                                // During SkillCheck, controller only issues safety releases.
+                                // A press here is unexpected — use raw press.
+                                if let Err(e) = client.press() { tracing::warn!("press failed: {:#}", e); }
+                            } else {
+                                // Cast/hook/collect: atomic click (50ms hold)
+                                if let Err(e) = client.click() { tracing::warn!("click failed: {:#}", e); }
+                            }
                         }
                         crate::controller::states::Action::Release => {
-                            let _ = client.release();
+                            if let Err(e) = client.release() { tracing::warn!("release failed: {:#}", e); }
                         }
                     }
                     // If controller issued an action during SkillCheck, it's a safety
@@ -410,11 +441,36 @@ async fn game_loop(
                 }
             }
 
+            // Human override dispatch: outside SkillCheck, fish button clicks
+            // go directly to the game window as press/release events.
+            if cur_phase != FishingPhase::SkillCheck {
+                if human_override_rx.is_some() {
+                    // We already drained above; just apply current state.
+                    // Only act when human is actively overriding (pressing the fish button).
+                    if human_pressing {
+                        if let Some(ref mut client) = input_client {
+                            if let Err(e) = client.press() { tracing::warn!("press failed: {:#}", e); }
+                        }
+                    } else {
+                        // Release only if we were pressing (InputClient idempotency handles this)
+                        if let Some(ref mut client) = input_client {
+                            if let Err(e) = client.release() { tracing::warn!("release failed: {:#}", e); }
+                        }
+                    }
+                }
+            }
+
             // During SKILL_CHECK, always run the brain (for learning + debug overlay).
             // Only skip sending its action when the controller safety-overrides.
             if cur_phase == FishingPhase::SkillCheck {
                 if let Some(ref sc) = vision_result.skill_check {
                     if let Some(ref mut br) = brain {
+                        // Notify brain of human input for DAgger training data.
+                        // This latches shadow mode on first press.
+                        if human_override_rx.is_some() {
+                            br.notify_human_input(human_pressing);
+                        }
+
                         brain_name_str = br.name().to_string();
 
                         let input = brain::SkillCheckInput {
@@ -422,8 +478,10 @@ async fn game_loop(
                             bar_position: sc.bar_position,
                             bar_bottom: sc.bar_bottom,
                             bar_velocity: sc.bar_velocity,
+                            bar_acceleration: sc.bar_acceleration,
                             dot_position: sc.dot_position,
                             dot_velocity: sc.dot_velocity,
+                            dot_acceleration: sc.dot_acceleration,
                             progress: sc.progress,
                         };
 
@@ -431,12 +489,25 @@ async fn game_loop(
                         brain_action_str = format!("{:?}", action);
                         brain_debug_info = br.debug_info();
 
-                        // Send brain's action unless controller overrode or shadow mode
-                        if !ctrl_override && !br.is_shadow() {
-                            if let Some(ref mut client) = input_client {
-                                match action {
-                                    brain::Action::Press => { let _ = client.press(); }
-                                    brain::Action::Release => { let _ = client.release(); }
+                        // Dispatch action: human's in shadow mode, brain's otherwise.
+                        // InputClient idempotency prevents duplicate press/release.
+                        if !ctrl_override {
+                            if br.is_shadow() {
+                                // Shadow mode: send human's press/release state
+                                if let Some(ref mut client) = input_client {
+                                    if human_pressing {
+                                        if let Err(e) = client.press() { tracing::warn!("press failed: {:#}", e); }
+                                    } else {
+                                        if let Err(e) = client.release() { tracing::warn!("release failed: {:#}", e); }
+                                    }
+                                }
+                            } else {
+                                // Normal mode: send brain's action
+                                if let Some(ref mut client) = input_client {
+                                    match action {
+                                        brain::Action::Press => { if let Err(e) = client.press() { tracing::warn!("press failed: {:#}", e); } }
+                                        brain::Action::Release => { if let Err(e) = client.release() { tracing::warn!("release failed: {:#}", e); } }
+                                    }
                                 }
                             }
                         }
@@ -446,24 +517,40 @@ async fn game_loop(
 
             // Detect transition OUT of skill check (fires once)
             if prev_phase == FishingPhase::SkillCheck && cur_phase != FishingPhase::SkillCheck {
-                // Release mouse if brain was pressing
+                let was_shadow = brain.as_ref().map_or(false, |b| b.is_shadow());
+
+                // Release mouse if anything was pressing (brain or human)
                 if let Some(ref mut client) = input_client {
                     if client.is_pressed() {
-                        let _ = client.release();
-                        // For Lost: the release acts as a game cast
-                        if cur_phase == FishingPhase::Lost {
+                        if let Err(e) = client.release() { tracing::warn!("release failed: {:#}", e); }
+                        if !was_shadow && cur_phase == FishingPhase::Lost {
                             ctrl.notify_release_cast();
                         }
                     }
                 }
-                // Reset brain shadow mode
+
+                // Always reset brain state for next round
                 if let Some(ref mut br) = brain {
                     br.end_round();
+                }
+
+                // Reset human pressing state after round ends
+                human_pressing = false;
+            }
+        } else {
+            // No controller/brain — human override still sends clicks to game
+            if human_override_rx.is_some() {
+                if let Some(ref mut client) = input_client {
+                    if human_pressing {
+                        if let Err(e) = client.press() { tracing::warn!("press failed: {:#}", e); }
+                    } else {
+                        if let Err(e) = client.release() { tracing::warn!("release failed: {:#}", e); }
+                    }
                 }
             }
         }
 
-        // 7. Build detection-focused status (fallback when no automation)
+        // 8. Build detection-focused status (fallback when no automation)
         let phase = if !ctrl_phase_str.is_empty() {
             ctrl_phase_str.clone()
         } else if vision_result.skill_check.is_some() {
@@ -474,7 +561,31 @@ async fn game_loop(
             "detecting".to_string()
         };
 
-        // 8. Send overlay update (non-blocking)
+        // 8b. Write agent live data snapshot for annotator UI
+        if let Ok(mut live) = agent_live.lock() {
+            live.fps = current_fps;
+            live.inference_ms = vision_result.inference_ms;
+            live.controller_phase = ctrl_phase_str.clone();
+            if let Some(ref sc) = vision_result.skill_check {
+                live.bar_position = sc.bar_position;
+                live.bar_top = sc.bar_top;
+                live.bar_bottom = sc.bar_bottom;
+                live.bar_velocity = sc.bar_velocity;
+                live.bar_acceleration = sc.bar_acceleration;
+                live.fish_position = sc.dot_position;
+                live.fish_velocity = sc.dot_velocity;
+                live.fish_acceleration = sc.dot_acceleration;
+                live.progress = sc.progress;
+                live.brain_prob = brain_debug_info.as_ref().map_or(0.0, |d| d.prob);
+                live.action_pressing = brain_action_str == "Press";
+                live.raw_bar_position = sc.raw_bar_position;
+                live.raw_bar_top = sc.raw_bar_top;
+                live.raw_bar_bottom = sc.raw_bar_bottom;
+                live.raw_dot_position = sc.raw_dot_position;
+            }
+        }
+
+        // 9. Send overlay update (non-blocking)
         let mut overlay_state = build_overlay_state(
             vision_result,
             &phase,

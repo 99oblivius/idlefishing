@@ -384,7 +384,10 @@ fn activation_to_rgb(val: f32, max_abs: f32) -> (f64, f64, f64) {
 }
 
 /// Input feature names, matching the order in NeuralBrain::build_features.
-const INPUT_FEATURE_LABELS: &[&str] = &["gap", "dot_pos", "bar_pos", "bar_vel", "dot_vel"];
+const INPUT_FEATURE_LABELS: &[&str] = &[
+    "gap", "edge_dist", "bar_pos", "bar_vel", "bar_acc",
+    "dot_pos", "dot_vel", "dot_acc", "bar_size", "progress",
+];
 
 /// Draw the neural network as vertical columns left-to-right (input → hidden → output)
 /// with input feature labels on the left. Positioned from top-left corner downward.
@@ -401,7 +404,7 @@ fn draw_network_diagram(
     let node_r = 2.5;
     let node_v_spacing = 6.0;
     let layer_h_spacing = 16.0;
-    let label_w = 38.0; // space for labels on the left
+    let label_w = 48.0; // space for labels on the left
 
     let n_layers = debug.activations.len();
     let max_nodes = debug.activations.iter().map(|l| l.values.len()).max().unwrap_or(1);
