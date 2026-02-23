@@ -14,6 +14,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use crate::brain::Brain as _;
+use crate::config::{AnnotatorMode, BrainActive, ProfilerScalar};
 
 // ---------------------------------------------------------------------------
 // Data types
@@ -49,25 +50,6 @@ enum TrainingMode {
     Profiler,
     /// Gameplay RL training (unimplemented — greyed out).
     Agent,
-}
-
-/// Which scalar value the user is placing in Profiler mode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ProfilerScalar {
-    BarTop,
-    BarBottom,
-    Fish,
-}
-
-impl ProfilerScalar {
-    fn label(self) -> &'static str {
-        match self {
-            Self::BarTop => "Bar Top",
-            Self::BarBottom => "Bar Bottom",
-            Self::Fish => "Fish",
-        }
-    }
-
 }
 
 /// Label data for a single profiler frame (JSON sidecar).
@@ -675,18 +657,14 @@ impl AnnotatorState {
             .map(|c| c.annotator)
             .unwrap_or_default();
 
-        let training_mode = match annotator_config.mode.as_str() {
-            "profiler" => TrainingMode::Profiler,
-            "agent" => TrainingMode::Agent,
-            _ => TrainingMode::Detector,
+        let training_mode = match annotator_config.mode {
+            AnnotatorMode::Profiler => TrainingMode::Profiler,
+            AnnotatorMode::Agent => TrainingMode::Agent,
+            AnnotatorMode::Detector => TrainingMode::Detector,
         };
 
         let mut profiler = ProfilerState::new(profiler_dir);
-        profiler.active_scalar = match annotator_config.profiler_active_scalar.as_str() {
-            "bar_top" => ProfilerScalar::BarTop,
-            "bar_bottom" => ProfilerScalar::BarBottom,
-            _ => ProfilerScalar::Fish,
-        };
+        profiler.active_scalar = annotator_config.profiler_active_scalar;
         profiler.show_onion = annotator_config.profiler_show_onion;
 
         Self {
@@ -4532,7 +4510,7 @@ fn open_simulation_dialog(
                 // Background thread: run simulation at real-time speed
                 std::thread::spawn(move || {
                     let brain_config = crate::config::BrainConfig {
-                        active: "neural".to_string(),
+                        active: BrainActive::Neural,
                         model_path,
                     };
                     let mut brain = crate::brain::neural::NeuralBrain::new(
@@ -5544,7 +5522,7 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
     brain_toggle.set_tooltip_text(Some("Enable neural brain automation"));
     {
         let cfg_for_brain = crate::config::Config::load(PathBuf::from("config.toml")).unwrap_or_default();
-        brain_toggle.set_active(cfg_for_brain.brain.active == "neural");
+        brain_toggle.set_active(cfg_for_brain.brain.active == BrainActive::Neural);
     }
     settings_pop_box.append(&brain_toggle);
 
@@ -6206,9 +6184,9 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                 let mut config_for_conf = crate::config::Config::load(PathBuf::from("config.toml"))
                     .unwrap_or_default();
                 config_for_conf.brain.active = if brain_toggle_for_run.is_active() {
-                    "neural".to_string()
+                    BrainActive::Neural
                 } else {
-                    "off".to_string()
+                    BrainActive::Off
                 };
                 let bite_val = config_for_conf.vision.bite_confidence
                     .unwrap_or(config_for_conf.vision.detection_confidence);
@@ -6537,9 +6515,9 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
         brain_toggle.connect_toggled(move |btn| {
             if let Ok(mut cfg) = crate::config::Config::load(PathBuf::from("config.toml")) {
                 cfg.brain.active = if btn.is_active() {
-                    "neural".to_string()
+                    BrainActive::Neural
                 } else {
-                    "off".to_string()
+                    BrainActive::Off
                 };
                 if let Err(e) = cfg.save("config.toml") {
                     tracing::warn!("Failed to save brain toggle: {:#}", e);
@@ -6712,10 +6690,10 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                 }
                 st.training_mode = mode;
                 st.annotator_config.mode = match mode {
-                    TrainingMode::Detector => "detector",
-                    TrainingMode::Profiler => "profiler",
-                    TrainingMode::Agent => "agent",
-                }.to_string();
+                    TrainingMode::Detector => AnnotatorMode::Detector,
+                    TrainingMode::Profiler => AnnotatorMode::Profiler,
+                    TrainingMode::Agent => AnnotatorMode::Agent,
+                };
                 st.save_annotator_config();
                 // Load data for new mode
                 match mode {
@@ -6867,7 +6845,7 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
             popover.popdown();
             let mut st = state.borrow_mut();
             st.profiler.active_scalar = ProfilerScalar::BarTop;
-            st.annotator_config.profiler_active_scalar = "bar_top".to_string();
+            st.annotator_config.profiler_active_scalar = ProfilerScalar::BarTop;
             st.save_annotator_config();
             drop(st);
             scalar_menu_btn.set_label("Bar Top");
@@ -6881,7 +6859,7 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
             popover.popdown();
             let mut st = state.borrow_mut();
             st.profiler.active_scalar = ProfilerScalar::BarBottom;
-            st.annotator_config.profiler_active_scalar = "bar_bottom".to_string();
+            st.annotator_config.profiler_active_scalar = ProfilerScalar::BarBottom;
             st.save_annotator_config();
             drop(st);
             scalar_menu_btn.set_label("Bar Bottom");
@@ -6895,7 +6873,7 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
             popover.popdown();
             let mut st = state.borrow_mut();
             st.profiler.active_scalar = ProfilerScalar::Fish;
-            st.annotator_config.profiler_active_scalar = "fish".to_string();
+            st.annotator_config.profiler_active_scalar = ProfilerScalar::Fish;
             st.save_annotator_config();
             drop(st);
             scalar_menu_btn.set_label("Fish");
@@ -7125,7 +7103,7 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                     k if k == GdkKey::_1 => {
                         let mut st = state.borrow_mut();
                         st.profiler.active_scalar = ProfilerScalar::BarTop;
-                        st.annotator_config.profiler_active_scalar = "bar_top".to_string();
+                        st.annotator_config.profiler_active_scalar = ProfilerScalar::BarTop;
                         st.save_annotator_config();
                         drop(st);
                         scalar_menu_btn.set_label("Bar Top");
@@ -7135,7 +7113,7 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                     k if k == GdkKey::_2 => {
                         let mut st = state.borrow_mut();
                         st.profiler.active_scalar = ProfilerScalar::BarBottom;
-                        st.annotator_config.profiler_active_scalar = "bar_bottom".to_string();
+                        st.annotator_config.profiler_active_scalar = ProfilerScalar::BarBottom;
                         st.save_annotator_config();
                         drop(st);
                         scalar_menu_btn.set_label("Bar Bottom");
@@ -7145,7 +7123,7 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                     k if k == GdkKey::_3 => {
                         let mut st = state.borrow_mut();
                         st.profiler.active_scalar = ProfilerScalar::Fish;
-                        st.annotator_config.profiler_active_scalar = "fish".to_string();
+                        st.annotator_config.profiler_active_scalar = ProfilerScalar::Fish;
                         st.save_annotator_config();
                         drop(st);
                         scalar_menu_btn.set_label("Fish");
@@ -7824,7 +7802,7 @@ fn draw_agent_page(cr: &cairo::Context, width: f64, height: f64, state: &Annotat
     let stats = [
         ("Model status", if model_exists { "loaded" } else { "fresh" }.to_string()),
         ("Weight file", brain_cfg.model_path.clone()),
-        ("Active brain", brain_cfg.active.clone()),
+        ("Active brain", brain_cfg.active.to_string()),
         ("Pipeline", if state.pipeline_running { "running" } else if state.pipeline_loading { "loading..." } else { "stopped" }.to_string()),
         ("FPS", format!("{:.1}", live.fps)),
         ("Inference", format!("{:.1} ms", live.inference_ms)),

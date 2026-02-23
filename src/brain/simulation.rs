@@ -469,7 +469,7 @@ pub fn run_pretraining(
     let start_time = Instant::now();
 
     let brain_config = BrainConfig {
-        active: "neural".to_string(),
+        active: crate::config::BrainActive::Neural,
         model_path: model_path.clone(),
     };
     // Sim pre-training always trains (override freeze_weights)
@@ -941,7 +941,7 @@ fn save_genome_to_model(genome: &[f32], model_path: &str, _sim_cfg: &SimulationC
     // Build a fresh NeuralBrain (allocates VarMap with correct variable names/shapes).
     // Use a temp path so it doesn't load existing weights (we're replacing everything).
     let brain_config = BrainConfig {
-        active: "neural".to_string(),
+        active: crate::config::BrainActive::Neural,
         model_path: model_path.to_string(),
     };
     let neural_cfg = crate::config::NeuralConfig::default();

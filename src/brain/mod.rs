@@ -99,7 +99,7 @@ pub trait Brain: Send {
 pub fn create_brain(
     config: &crate::config::Config,
 ) -> Option<Box<dyn Brain>> {
-    if config.brain.active == "neural" {
+    if config.brain.active == crate::config::BrainActive::Neural {
         let brain = neural::NeuralBrain::new(
             &config.brain,
             &config.neural,

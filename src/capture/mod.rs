@@ -19,12 +19,12 @@ pub trait FrameSource: Send {
 /// This is async because PipeWire portal negotiation requires D-Bus.
 /// Tries PipeWire first, falls back to grim on failure.
 pub async fn create_capture(config: &crate::config::CaptureConfig) -> Result<Box<dyn FrameSource>> {
-    match config.backend.as_str() {
-        "grim" => {
+    match config.backend {
+        crate::config::CaptureBackend::Grim => {
             tracing::info!("Using grim capture backend");
             Ok(Box::new(grim::GrimCapture::new(config)?))
         }
-        _ => {
+        crate::config::CaptureBackend::Pipewire => {
             tracing::info!("Attempting PipeWire capture backend");
             match pipewire::PipewireCapture::new(config).await {
                 Ok(cap) => {

@@ -2,7 +2,59 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureBackend {
+    Pipewire,
+    Grim,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrainActive {
+    Heuristic,
+    Neural,
+    Off,
+}
+
+impl fmt::Display for BrainActive {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Heuristic => write!(f, "heuristic"),
+            Self::Neural => write!(f, "neural"),
+            Self::Off => write!(f, "off"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotatorMode {
+    Detector,
+    Profiler,
+    Agent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfilerScalar {
+    BarTop,
+    BarBottom,
+    Fish,
+}
+
+impl ProfilerScalar {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BarTop => "Bar Top",
+            Self::BarBottom => "Bar Bottom",
+            Self::Fish => "Fish",
+        }
+    }
+}
 
 /// Main configuration structure
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,8 +76,8 @@ pub struct Config {
 /// Screen capture configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptureConfig {
-    /// Capture backend: "pipewire" or "grim"
-    pub backend: String,
+    /// Capture backend
+    pub backend: CaptureBackend,
     /// Restore token from previous portal session (auto-populated)
     pub restore_token: String,
     /// Fallback output name for grim
@@ -85,8 +137,8 @@ pub struct OverlayConfig {
 /// AI brain configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrainConfig {
-    /// Active brain type: "pid", "heuristic", or "neural"
-    pub active: String,
+    /// Active brain type
+    pub active: BrainActive,
     /// Path to neural network model
     pub model_path: String,
 }
@@ -157,8 +209,8 @@ impl Default for NeuralConfig {
 /// Annotator UI persistent settings
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnnotatorConfig {
-    /// Active training mode: "detector", "profiler", "agent"
-    pub mode: String,
+    /// Active training mode
+    pub mode: AnnotatorMode,
 
     // Detector training
     pub detector_imgsz: u32,
@@ -174,8 +226,8 @@ pub struct AnnotatorConfig {
     pub profiler_patience: u32,
 
     // Profiler UI state
-    /// Active scalar: "bar_top", "bar_bottom", "fish"
-    pub profiler_active_scalar: String,
+    /// Active scalar
+    pub profiler_active_scalar: ProfilerScalar,
     /// Whether onion skin overlay is enabled
     pub profiler_show_onion: bool,
 }
@@ -183,7 +235,7 @@ pub struct AnnotatorConfig {
 impl Default for AnnotatorConfig {
     fn default() -> Self {
         Self {
-            mode: "detector".to_string(),
+            mode: AnnotatorMode::Detector,
             detector_imgsz: 640,
             detector_epochs: 2000,
             detector_patience: 50,
@@ -192,7 +244,7 @@ impl Default for AnnotatorConfig {
             profiler_batch_size: 32,
             profiler_val_split: 0.15,
             profiler_patience: 30,
-            profiler_active_scalar: "fish".to_string(),
+            profiler_active_scalar: ProfilerScalar::Fish,
             profiler_show_onion: true,
         }
     }
@@ -422,7 +474,7 @@ impl Default for Config {
 impl Default for CaptureConfig {
     fn default() -> Self {
         Self {
-            backend: "pipewire".to_string(),
+            backend: CaptureBackend::Pipewire,
             restore_token: String::new(),
             grim_output: String::new(),
         }
@@ -476,7 +528,7 @@ impl Default for OverlayConfig {
 impl Default for BrainConfig {
     fn default() -> Self {
         Self {
-            active: "heuristic".to_string(),
+            active: BrainActive::Heuristic,
             model_path: "models/brains/brain.safetensors".to_string(),
         }
     }
@@ -503,15 +555,15 @@ mod tests {
         assert!(config.is_ok(), "Failed to load config.toml: {:?}", config.err());
 
         let config = config.unwrap();
-        assert_eq!(config.capture.backend, "pipewire");
+        assert_eq!(config.capture.backend, CaptureBackend::Pipewire);
     }
 
     #[test]
     fn test_default_config() {
         let config = Config::default();
-        assert_eq!(config.capture.backend, "pipewire");
+        assert_eq!(config.capture.backend, CaptureBackend::Pipewire);
         assert_eq!(config.overlay.enabled, false);
-        assert_eq!(config.brain.active, "heuristic");
+        assert_eq!(config.brain.active, BrainActive::Heuristic);
         assert_eq!(config.training.batch_size, 64);
     }
 
