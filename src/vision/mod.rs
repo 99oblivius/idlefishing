@@ -480,19 +480,19 @@ impl VisionPipeline {
     }
 
     /// Return the current frame count (number of frames processed so far).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn frame_count(&self) -> u64 {
         self.frame_count
     }
 
     /// Check whether the pipeline is actively tracking the skill-check UI.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_tracking(&self) -> bool {
         self.tracker.is_tracking()
     }
 
     /// Reset all tracking state (e.g. after the skill check ends or is lost).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn reset_tracking(&mut self) {
         self.tracker.reset();
     }

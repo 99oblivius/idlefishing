@@ -15,12 +15,7 @@ pub struct Quadrilateral {
     pub corners: [Point2<f32>; 4],
     /// Area of the quadrilateral in pixels squared.
     pub area: f32,
-    /// Aspect ratio: length of the longer side pair divided by the shorter.
-    #[allow(dead_code)]
-    pub aspect_ratio: f32,
 }
-
-impl Quadrilateral {}
 
 // ---------------------------------------------------------------------------
 // 2. Parallel pair finder

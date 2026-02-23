@@ -495,20 +495,9 @@ impl YoloDetector {
                     + (corners[3].x * corners[0].y - corners[0].x * corners[3].y))
                     .abs();
 
-            // Approximate aspect ratio from edge lengths
-            let top = ((corners[1].x - corners[0].x).powi(2)
-                + (corners[1].y - corners[0].y).powi(2))
-            .sqrt();
-            let left = ((corners[3].x - corners[0].x).powi(2)
-                + (corners[3].y - corners[0].y).powi(2))
-            .sqrt();
-            let short = top.min(left).max(1.0);
-            let long = top.max(left);
-
             Quadrilateral {
                 corners,
                 area,
-                aspect_ratio: long / short,
             }
         } else {
             // Fallback: axis-aligned bbox
@@ -524,7 +513,6 @@ impl YoloDetector {
                     Point2::new(cx - half_w, cy + half_h),
                 ],
                 area: w * h,
-                aspect_ratio: w.max(h) / w.min(h).max(1.0),
             }
         }
     }
@@ -549,7 +537,6 @@ mod tests {
         assert_eq!(quad.corners[2], Point2::new(110.0, 55.0)); // BR
         assert_eq!(quad.corners[3], Point2::new(90.0, 55.0)); // BL
         assert_eq!(quad.area, 200.0);
-        assert_eq!(quad.aspect_ratio, 2.0);
     }
 
     #[test]
@@ -573,7 +560,6 @@ mod tests {
         assert_eq!(quad.corners[2], Point2::new(115.0, 210.0));
         assert_eq!(quad.corners[3], Point2::new(85.0, 210.0));
         assert!(quad.area > 0.0);
-        assert!(quad.aspect_ratio > 1.0);
     }
 
     #[test]
