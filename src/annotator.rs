@@ -13,6 +13,8 @@ use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+use crate::brain::Brain as _;
+
 // ---------------------------------------------------------------------------
 // Data types
 // ---------------------------------------------------------------------------
@@ -407,8 +409,12 @@ struct AnnotatorState {
     annotator_config: crate::config::AnnotatorConfig,
     /// Whether the human is currently pressing in the Agent fish area.
     agent_pressing: bool,
-    /// Whether the pipeline is currently running (for Agent click-to-fish).
+    /// Whether the pipeline is loading (PipeWire + models initializing).
+    pipeline_loading: bool,
+    /// Whether the pipeline is fully running (for Agent click-to-fish).
     pipeline_running: bool,
+    /// Live data snapshot from the runtime (updated by glib timer).
+    live_data: crate::brain::AgentLiveData,
 }
 
 const CLASS_NAMES: [&str; 3] = ["bite", "skillbar", "progressbar"];
@@ -701,7 +707,9 @@ impl AnnotatorState {
             profiler,
             annotator_config,
             agent_pressing: false,
+            pipeline_loading: false,
             pipeline_running: false,
+            live_data: Default::default(),
         }
     }
 
@@ -3503,6 +3511,1103 @@ fn open_profiler_training_dialog(
 }
 
 // ---------------------------------------------------------------------------
+// Simulation Pre-Training Dialog
+// ---------------------------------------------------------------------------
+
+/// Draw 2x2 chart grid for simulation training metrics.
+fn draw_simulation_training_plot(
+    cr: &cairo::Context,
+    width: f64,
+    height: f64,
+    metrics: &TrainingMetrics,
+) {
+    // Dark background fill
+    cr.set_source_rgb(0.059, 0.059, 0.137);
+    cr.rectangle(0.0, 0.0, width, height);
+    let _ = cr.fill();
+
+    if metrics.epochs.is_empty() {
+        cr.set_source_rgba(0.5, 0.5, 0.55, 1.0);
+        cr.set_font_size(16.0);
+        let msg = "No training data — click Start Training";
+        let (msg_w, msg_h) = cr.text_extents(msg)
+            .map(|e| (e.width(), e.height()))
+            .unwrap_or((0.0, 0.0));
+        cr.move_to((width - msg_w) / 2.0, (height + msg_h) / 2.0);
+        let _ = cr.show_text(msg);
+        return;
+    }
+
+    let gap = 4.0;
+    let cw = (width - gap) / 2.0;
+    let ch = (height - gap) / 2.0;
+
+    // Top-left: Mean Reward / Episode (raw + rolling avg)
+    draw_chart(cr, 0.0, 0.0, cw, ch, "Mean Reward / Episode", metrics,
+        &["mean_reward", "reward_avg"], ChartScale::Linear, false);
+
+    // Top-right: Progress Reached (raw + rolling avg)
+    draw_chart(cr, cw + gap, 0.0, cw, ch, "Progress Reached", metrics,
+        &["progress_reached", "progress_avg"], ChartScale::Linear, false);
+
+    // Bottom-left: PPO Loss
+    draw_chart(cr, 0.0, ch + gap, cw, ch, "PPO Loss", metrics,
+        &["policy_loss"], ChartScale::Log, false);
+
+    // Bottom-right: Clicks / Episode (raw + rolling avg)
+    draw_chart(cr, cw + gap, ch + gap, cw, ch, "Clicks / Episode", metrics,
+        &["clicks", "clicks_avg"], ChartScale::Linear, false);
+}
+
+/// Draw GA training charts: Best/Mean/Worst fitness + Diversity per generation.
+fn draw_ga_training_plot(
+    cr: &cairo::Context,
+    width: f64,
+    height: f64,
+    metrics: &TrainingMetrics,
+) {
+    // Dark background fill
+    cr.set_source_rgb(0.059, 0.059, 0.137);
+    cr.rectangle(0.0, 0.0, width, height);
+    let _ = cr.fill();
+
+    if metrics.epochs.is_empty() {
+        cr.set_source_rgba(0.5, 0.5, 0.55, 1.0);
+        cr.set_font_size(16.0);
+        let msg = "No training data — click Start Training";
+        let (msg_w, msg_h) = cr.text_extents(msg)
+            .map(|e| (e.width(), e.height()))
+            .unwrap_or((0.0, 0.0));
+        cr.move_to((width - msg_w) / 2.0, (height + msg_h) / 2.0);
+        let _ = cr.show_text(msg);
+        return;
+    }
+
+    let gap = 4.0;
+    let cw = (width - gap) / 2.0;
+    let ch = (height - gap) / 2.0;
+
+    // Top-left: Best Fitness / Generation (raw + rolling avg)
+    // mean_reward = best fitness, reward_avg = rolling avg of best
+    draw_chart(cr, 0.0, 0.0, cw, ch, "Best Fitness / Gen", metrics,
+        &["mean_reward", "reward_avg"], ChartScale::Linear, false);
+
+    // Top-right: Mean Population Fitness (raw + rolling avg)
+    // progress_reached = mean population fitness, progress_avg = rolling avg
+    draw_chart(cr, cw + gap, 0.0, cw, ch, "Mean Pop. Fitness", metrics,
+        &["progress_reached", "progress_avg"], ChartScale::Linear, false);
+
+    // Bottom-left: Worst Fitness / Generation
+    // policy_loss = worst fitness
+    draw_chart(cr, 0.0, ch + gap, cw, ch, "Worst Fitness / Gen", metrics,
+        &["policy_loss"], ChartScale::Linear, false);
+
+    // Bottom-right: Diversity (fitness std dev)
+    // entropy column stores diversity
+    draw_chart(cr, cw + gap, ch + gap, cw, ch, "Diversity (std dev)", metrics,
+        &["entropy"], ChartScale::Linear, false);
+}
+
+/// Draw the simulation preview: a vertical gauge with bar, fish, and progress.
+/// State tuple: (bar_pos, fish_pos, bar_top, bar_bottom, progress, pressing, episode, step)
+fn draw_simulation_preview(
+    cr: &cairo::Context,
+    width: f64,
+    height: f64,
+    state: &(f32, f32, f32, f32, f32, bool, u32, u32),
+) {
+    let (bar_pos, fish_pos, bar_top, bar_bottom, progress, pressing, episode, step) = *state;
+
+    // Dark background
+    cr.set_source_rgb(0.059, 0.059, 0.137);
+    cr.rectangle(0.0, 0.0, width, height);
+    let _ = cr.fill();
+
+    let margin = 40.0;
+    let gauge_w = 60.0;
+    let gauge_x = (width - gauge_w) / 2.0;
+    let gauge_h = height - margin * 2.0;
+    let gauge_y = margin;
+
+    // Gauge background
+    cr.set_source_rgba(0.15, 0.15, 0.25, 1.0);
+    cr.rectangle(gauge_x, gauge_y, gauge_w, gauge_h);
+    let _ = cr.fill();
+
+    // Gauge border
+    cr.set_source_rgba(0.4, 0.4, 0.5, 0.8);
+    cr.set_line_width(1.5);
+    cr.rectangle(gauge_x, gauge_y, gauge_w, gauge_h);
+    let _ = cr.stroke();
+
+    // Helper: position (0..1) to pixel Y (0=bottom, 1=top of gauge)
+    let pos_to_y = |p: f32| -> f64 {
+        gauge_y + gauge_h - (p as f64 * gauge_h)
+    };
+
+    // Draw bar (catch zone) — green rectangle
+    let bar_y_top = pos_to_y(bar_top);
+    let bar_y_bottom = pos_to_y(bar_bottom);
+    let bar_h = bar_y_bottom - bar_y_top;
+    if pressing {
+        cr.set_source_rgba(0.2, 0.7, 0.3, 0.5);
+    } else {
+        cr.set_source_rgba(0.2, 0.5, 0.3, 0.4);
+    }
+    cr.rectangle(gauge_x + 2.0, bar_y_top, gauge_w - 4.0, bar_h);
+    let _ = cr.fill();
+
+    // Bar border
+    cr.set_source_rgba(0.3, 0.8, 0.4, 0.8);
+    cr.set_line_width(1.0);
+    cr.rectangle(gauge_x + 2.0, bar_y_top, gauge_w - 4.0, bar_h);
+    let _ = cr.stroke();
+
+    // Bar center line
+    let bar_center_y = pos_to_y(bar_pos);
+    cr.set_source_rgba(0.3, 0.8, 0.4, 0.6);
+    cr.set_line_width(1.0);
+    cr.move_to(gauge_x + 4.0, bar_center_y);
+    cr.line_to(gauge_x + gauge_w - 4.0, bar_center_y);
+    let _ = cr.stroke();
+
+    // Draw fish (dot) — bright circle
+    let fish_y = pos_to_y(fish_pos);
+    let fish_inside = fish_pos >= bar_bottom && fish_pos <= bar_top;
+    if fish_inside {
+        cr.set_source_rgba(0.973, 0.710, 0.0, 1.0); // gold when inside
+    } else {
+        cr.set_source_rgba(0.914, 0.271, 0.376, 1.0); // red when outside
+    }
+    cr.arc(gauge_x + gauge_w / 2.0, fish_y, 6.0, 0.0, std::f64::consts::PI * 2.0);
+    let _ = cr.fill();
+    // Fish outline
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.8);
+    cr.set_line_width(1.0);
+    cr.arc(gauge_x + gauge_w / 2.0, fish_y, 6.0, 0.0, std::f64::consts::PI * 2.0);
+    let _ = cr.stroke();
+
+    // Progress bar on the right side
+    let prog_x = gauge_x + gauge_w + 16.0;
+    let prog_w = 14.0;
+    // Background
+    cr.set_source_rgba(0.15, 0.15, 0.25, 1.0);
+    cr.rectangle(prog_x, gauge_y, prog_w, gauge_h);
+    let _ = cr.fill();
+    // Fill
+    let prog_fill_h = progress as f64 * gauge_h;
+    cr.set_source_rgba(0.325, 0.847, 0.984, 0.8); // cyan
+    cr.rectangle(prog_x, gauge_y + gauge_h - prog_fill_h, prog_w, prog_fill_h);
+    let _ = cr.fill();
+    // Border
+    cr.set_source_rgba(0.4, 0.4, 0.5, 0.8);
+    cr.set_line_width(1.0);
+    cr.rectangle(prog_x, gauge_y, prog_w, gauge_h);
+    let _ = cr.stroke();
+
+    // Labels
+    cr.set_source_rgba(0.8, 0.8, 0.85, 1.0);
+    cr.set_font_size(11.0);
+
+    // "Bar" label left of gauge
+    cr.move_to(gauge_x - 30.0, bar_center_y + 4.0);
+    let _ = cr.show_text("Bar");
+
+    // "Fish" label left of gauge
+    cr.move_to(gauge_x - 30.0, fish_y + 4.0);
+    let _ = cr.show_text("Fish");
+
+    // Progress label
+    cr.move_to(prog_x - 2.0, gauge_y - 6.0);
+    let _ = cr.show_text("Prog");
+    cr.move_to(prog_x, gauge_y + gauge_h + 16.0);
+    let _ = cr.show_text(&format!("{:.0}%", progress * 100.0));
+
+    // Status text at top
+    cr.set_font_size(13.0);
+    cr.set_source_rgba(0.7, 0.7, 0.75, 1.0);
+    let status = format!("Episode {}  Step {}  {}", episode, step,
+        if pressing { "PRESSING" } else { "released" });
+    let status_w = cr.text_extents(&status).map(|e| e.width()).unwrap_or(0.0);
+    cr.move_to((width - status_w) / 2.0, 24.0);
+    let _ = cr.show_text(&status);
+
+    // Scale labels: 0.0 at bottom, 1.0 at top
+    cr.set_font_size(9.0);
+    cr.set_source_rgba(0.6, 0.6, 0.65, 1.0);
+    cr.move_to(gauge_x - 22.0, gauge_y + 4.0);
+    let _ = cr.show_text("1.0");
+    cr.move_to(gauge_x - 22.0, gauge_y + gauge_h + 4.0);
+    let _ = cr.show_text("0.0");
+    cr.move_to(gauge_x - 22.0, gauge_y + gauge_h / 2.0 + 4.0);
+    let _ = cr.show_text("0.5");
+}
+
+/// Open the simulation pre-training dialog as a secondary window.
+fn open_simulation_dialog(
+    parent: &gtk4::ApplicationWindow,
+    model_path: String,
+    annotator_state: Rc<RefCell<AnnotatorState>>,
+) {
+    let dialog = gtk4::Window::builder()
+        .title("Simulation Pre-Training")
+        .default_width(900)
+        .default_height(600)
+        .transient_for(parent)
+        .modal(false)
+        .build();
+
+    let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    hbox.set_margin_start(8);
+    hbox.set_margin_end(8);
+    hbox.set_margin_top(8);
+    hbox.set_margin_bottom(8);
+
+    // --- Left panel: Parameters (scrollable) ---
+    let params_scroll = gtk4::ScrolledWindow::new();
+    params_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    params_scroll.set_min_content_width(220);
+    params_scroll.set_max_content_width(260);
+    params_scroll.set_vexpand(true);
+
+    let params_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    params_box.set_margin_start(4);
+    params_box.set_margin_end(4);
+    params_box.set_margin_top(4);
+    params_box.set_margin_bottom(4);
+
+    // Load current config
+    let cfg = crate::config::Config::load(std::path::PathBuf::from("config.toml"))
+        .unwrap_or_default();
+    let sim_cfg = cfg.simulation.clone();
+    let neural_cfg = cfg.neural.clone();
+    let training_cfg = cfg.training.clone();
+
+    // Helper to create a labeled SpinButton row
+    fn add_spin_f32(
+        parent: &gtk4::Box,
+        label: &str,
+        value: f64,
+        min: f64,
+        max: f64,
+        step: f64,
+        digits: u32,
+    ) -> gtk4::SpinButton {
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let lbl = gtk4::Label::new(Some(label));
+        lbl.set_halign(gtk4::Align::Start);
+        lbl.set_hexpand(true);
+        lbl.set_width_chars(12);
+        let spin = gtk4::SpinButton::with_range(min, max, step);
+        spin.set_digits(digits);
+        spin.set_value(value);
+        spin.set_width_chars(8);
+        row.append(&lbl);
+        row.append(&spin);
+        parent.append(&row);
+        spin
+    }
+
+    fn add_spin_u32(
+        parent: &gtk4::Box,
+        label: &str,
+        value: u32,
+        min: u32,
+        max: u32,
+        step: u32,
+    ) -> gtk4::SpinButton {
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let lbl = gtk4::Label::new(Some(label));
+        lbl.set_halign(gtk4::Align::Start);
+        lbl.set_hexpand(true);
+        lbl.set_width_chars(12);
+        let spin = gtk4::SpinButton::with_range(min as f64, max as f64, step as f64);
+        spin.set_digits(0);
+        spin.set_value(value as f64);
+        spin.set_width_chars(8);
+        row.append(&lbl);
+        row.append(&spin);
+        parent.append(&row);
+        spin
+    }
+
+    fn add_section(parent: &gtk4::Box, title: &str) {
+        let lbl = gtk4::Label::new(None);
+        lbl.set_markup(&format!("<b>{}</b>", title));
+        lbl.set_halign(gtk4::Align::Start);
+        lbl.set_margin_top(8);
+        parent.append(&lbl);
+        let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
+        parent.append(&sep);
+    }
+
+    // Physics
+    add_section(&params_box, "Physics");
+    let sp_gravity = add_spin_f32(&params_box, "Gravity", sim_cfg.gravity as f64, 0.0, 5.0, 0.01, 3);
+    let sp_thrust = add_spin_f32(&params_box, "Thrust", sim_cfg.thrust as f64, 0.0, 5.0, 0.01, 3);
+    let sp_damping = add_spin_f32(&params_box, "Damping", sim_cfg.damping as f64, 0.0, 10.0, 0.1, 2);
+    let sp_max_vel = add_spin_f32(&params_box, "Max Velocity", sim_cfg.max_velocity as f64, 0.0, 30.0, 0.5, 2);
+    let sp_bounce = add_spin_f32(&params_box, "Bounce", sim_cfg.bounce as f64, 0.0, 1.0, 0.05, 3);
+
+    // Fish
+    add_section(&params_box, "Fish");
+    let sp_fish_min_trip = add_spin_f32(&params_box, "Min Trip (s)", sim_cfg.fish_min_trip_secs as f64, 0.1, 10.0, 0.1, 2);
+    let sp_fish_max_trip = add_spin_f32(&params_box, "Max Trip (s)", sim_cfg.fish_max_trip_secs as f64, 0.1, 10.0, 0.1, 2);
+    let sp_fish_min_pause = add_spin_f32(&params_box, "Min Pause (s)", sim_cfg.fish_min_pause_secs as f64, 0.0, 5.0, 0.1, 2);
+    let sp_fish_max_pause = add_spin_f32(&params_box, "Max Pause (s)", sim_cfg.fish_max_pause_secs as f64, 0.0, 5.0, 0.1, 2);
+    let sp_fish_min_move = add_spin_f32(&params_box, "Min Move", sim_cfg.fish_min_move as f64, 0.0, 1.0, 0.01, 3);
+    let sp_fish_max_move = add_spin_f32(&params_box, "Max Move", sim_cfg.fish_max_move as f64, 0.0, 1.0, 0.01, 3);
+
+    // Bar
+    add_section(&params_box, "Bar");
+    let sp_bar_size = add_spin_f32(&params_box, "Bar Size", sim_cfg.bar_size as f64, 0.05, 1.0, 0.01, 3);
+
+    // Progress
+    add_section(&params_box, "Progress");
+    let sp_gain = add_spin_f32(&params_box, "Gain", sim_cfg.progress_gain as f64, 0.0, 2.0, 0.01, 3);
+    let sp_drain = add_spin_f32(&params_box, "Drain", sim_cfg.progress_drain as f64, 0.0, 2.0, 0.01, 3);
+    let sp_catch = add_spin_f32(&params_box, "Catch Thr.", sim_cfg.catch_threshold as f64, 0.0, 1.0, 0.01, 3);
+
+    // Reward shaping
+    add_section(&params_box, "Reward");
+    let sp_rew_prog_gain = add_spin_f32(&params_box, "Prog Gain", sim_cfg.reward_progress_gain as f64, 0.0, 50.0, 1.0, 2);
+    let sp_rew_prog_loss = add_spin_f32(&params_box, "Prog Loss", sim_cfg.reward_progress_loss as f64, 0.0, 50.0, 1.0, 2);
+    let sp_rew_catch = add_spin_f32(&params_box, "Catch Bonus", sim_cfg.reward_catch_bonus as f64, 0.0, 20.0, 0.5, 2);
+    let sp_rew_fail = add_spin_f32(&params_box, "Fail Penalty", sim_cfg.reward_fail_penalty as f64, -20.0, 0.0, 0.5, 2);
+
+    // Training
+    add_section(&params_box, "Training");
+    let sp_episodes = add_spin_u32(&params_box, "Episodes", sim_cfg.num_episodes, 1, 100_000, 100);
+    let sp_max_steps = add_spin_u32(&params_box, "Max Steps", sim_cfg.max_steps_per_episode, 10, 10_000, 50);
+    let sp_target_rew = add_spin_f32(&params_box, "Target Rew", sim_cfg.target_reward as f64, 0.0, 2.0, 0.05, 3);
+    let sp_window = add_spin_u32(&params_box, "Window", sim_cfg.target_window, 5, 500, 5);
+    let sp_hold_frames = add_spin_u32(&params_box, "Hold Frames", neural_cfg.min_hold_frames, 1, 30, 1);
+    let sp_input_lag = add_spin_u32(&params_box, "Input Lag", sim_cfg.input_lag_frames, 0, 10, 1);
+    let sp_obs_noise = add_spin_f32(&params_box, "Obs. Noise", sim_cfg.observation_noise as f64, 0.0, 0.1, 0.005, 4);
+
+    // Neural (PPO-only params) — wrapped in a box for conditional visibility
+    let neural_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    add_section(&neural_box, "Neural (PPO)");
+    let sp_lr = add_spin_f32(&neural_box, "Learn Rate", training_cfg.learning_rate as f64, 0.00001, 0.1, 0.0001, 5);
+    let sp_gamma = add_spin_f32(&neural_box, "Gamma", neural_cfg.gamma as f64, 0.0, 1.0, 0.01, 3);
+    let sp_entropy = add_spin_f32(&neural_box, "Entropy", neural_cfg.entropy_coeff as f64, 0.0, 1.0, 0.005, 4);
+    let sp_switch_pen = add_spin_f32(&neural_box, "Switch Pen.", neural_cfg.action_switch_penalty as f64, 0.0, 1.0, 0.01, 3);
+    let sp_dir_pen = add_spin_f32(&neural_box, "Dir. Penalty", neural_cfg.wrong_direction_penalty as f64, 0.0, 1.0, 0.01, 3);
+    neural_box.set_visible(false);
+    params_box.append(&neural_box);
+
+    // GA params — wrapped in a box for conditional visibility (hidden by default)
+    let ga_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    add_section(&ga_box, "GA");
+    let sp_ga_pop = add_spin_u32(&ga_box, "Population", sim_cfg.ga_population, 10, 1000, 10);
+    let sp_ga_gen = add_spin_u32(&ga_box, "Generations", sim_cfg.ga_generations, 10, 10_000, 50);
+    let sp_ga_eval = add_spin_u32(&ga_box, "Eval Episodes", sim_cfg.ga_eval_episodes, 1, 50, 1);
+    let sp_ga_elite = add_spin_u32(&ga_box, "Elitism", sim_cfg.ga_elitism, 1, 50, 1);
+    let sp_ga_mut_rate = add_spin_f32(&ga_box, "Mut. Rate", sim_cfg.ga_mutation_rate as f64, 0.0, 1.0, 0.01, 3);
+    let sp_ga_mut_scale = add_spin_f32(&ga_box, "Mut. Scale", sim_cfg.ga_mutation_scale as f64, 0.01, 2.0, 0.01, 3);
+    let sp_ga_cross = add_spin_f32(&ga_box, "Cross. Rate", sim_cfg.ga_crossover_rate as f64, 0.0, 1.0, 0.05, 3);
+    let sp_ga_immig = add_spin_f32(&ga_box, "Immigrant %", sim_cfg.ga_immigrant_rate as f64, 0.0, 0.5, 0.01, 3);
+    params_box.append(&ga_box);
+
+    // Auto-persist all simulation params to config.toml when any SpinButton changes
+    {
+        let spins_f32: Vec<(gtk4::SpinButton, Box<dyn Fn(&mut crate::config::Config, f32)>)> = vec![
+            (sp_gravity.clone(), Box::new(|c, v| c.simulation.gravity = v)),
+            (sp_thrust.clone(), Box::new(|c, v| c.simulation.thrust = v)),
+            (sp_damping.clone(), Box::new(|c, v| c.simulation.damping = v)),
+            (sp_max_vel.clone(), Box::new(|c, v| c.simulation.max_velocity = v)),
+            (sp_bounce.clone(), Box::new(|c, v| c.simulation.bounce = v)),
+            (sp_fish_min_trip.clone(), Box::new(|c, v| c.simulation.fish_min_trip_secs = v)),
+            (sp_fish_max_trip.clone(), Box::new(|c, v| c.simulation.fish_max_trip_secs = v)),
+            (sp_fish_min_pause.clone(), Box::new(|c, v| c.simulation.fish_min_pause_secs = v)),
+            (sp_fish_max_pause.clone(), Box::new(|c, v| c.simulation.fish_max_pause_secs = v)),
+            (sp_fish_min_move.clone(), Box::new(|c, v| c.simulation.fish_min_move = v)),
+            (sp_fish_max_move.clone(), Box::new(|c, v| c.simulation.fish_max_move = v)),
+            (sp_bar_size.clone(), Box::new(|c, v| c.simulation.bar_size = v)),
+            (sp_gain.clone(), Box::new(|c, v| c.simulation.progress_gain = v)),
+            (sp_drain.clone(), Box::new(|c, v| c.simulation.progress_drain = v)),
+            (sp_catch.clone(), Box::new(|c, v| c.simulation.catch_threshold = v)),
+            (sp_target_rew.clone(), Box::new(|c, v| c.simulation.target_reward = v)),
+            (sp_lr.clone(), Box::new(|c, v| c.training.learning_rate = v)),
+            (sp_gamma.clone(), Box::new(|c, v| c.neural.gamma = v)),
+            (sp_entropy.clone(), Box::new(|c, v| c.neural.entropy_coeff = v)),
+            (sp_switch_pen.clone(), Box::new(|c, v| c.neural.action_switch_penalty = v)),
+            (sp_dir_pen.clone(), Box::new(|c, v| c.neural.wrong_direction_penalty = v)),
+            (sp_ga_mut_rate.clone(), Box::new(|c, v| c.simulation.ga_mutation_rate = v)),
+            (sp_ga_mut_scale.clone(), Box::new(|c, v| c.simulation.ga_mutation_scale = v)),
+            (sp_ga_cross.clone(), Box::new(|c, v| c.simulation.ga_crossover_rate = v)),
+            (sp_ga_immig.clone(), Box::new(|c, v| c.simulation.ga_immigrant_rate = v)),
+            (sp_obs_noise.clone(), Box::new(|c, v| c.simulation.observation_noise = v)),
+            (sp_rew_prog_gain.clone(), Box::new(|c, v| c.simulation.reward_progress_gain = v)),
+            (sp_rew_prog_loss.clone(), Box::new(|c, v| c.simulation.reward_progress_loss = v)),
+            (sp_rew_catch.clone(), Box::new(|c, v| c.simulation.reward_catch_bonus = v)),
+            (sp_rew_fail.clone(), Box::new(|c, v| c.simulation.reward_fail_penalty = v)),
+        ];
+        for (spin, setter) in spins_f32 {
+            let setter = Rc::new(setter);
+            spin.connect_value_changed(move |s| {
+                if let Ok(mut cfg) = crate::config::Config::load(std::path::PathBuf::from("config.toml")) {
+                    setter(&mut cfg, s.value() as f32);
+                    let _ = cfg.save("config.toml");
+                }
+            });
+        }
+        let spins_u32: Vec<(gtk4::SpinButton, Box<dyn Fn(&mut crate::config::Config, u32)>)> = vec![
+            (sp_episodes.clone(), Box::new(|c, v| c.simulation.num_episodes = v)),
+            (sp_max_steps.clone(), Box::new(|c, v| c.simulation.max_steps_per_episode = v)),
+            (sp_window.clone(), Box::new(|c, v| c.simulation.target_window = v)),
+            (sp_hold_frames.clone(), Box::new(|c, v| c.neural.min_hold_frames = v)),
+            (sp_ga_pop.clone(), Box::new(|c, v| c.simulation.ga_population = v)),
+            (sp_ga_gen.clone(), Box::new(|c, v| c.simulation.ga_generations = v)),
+            (sp_ga_eval.clone(), Box::new(|c, v| c.simulation.ga_eval_episodes = v)),
+            (sp_ga_elite.clone(), Box::new(|c, v| c.simulation.ga_elitism = v)),
+            (sp_input_lag.clone(), Box::new(|c, v| c.simulation.input_lag_frames = v)),
+        ];
+        for (spin, setter) in spins_u32 {
+            let setter = Rc::new(setter);
+            spin.connect_value_changed(move |s| {
+                if let Ok(mut cfg) = crate::config::Config::load(std::path::PathBuf::from("config.toml")) {
+                    setter(&mut cfg, s.value() as u32);
+                    let _ = cfg.save("config.toml");
+                }
+            });
+        }
+    }
+
+    params_scroll.set_child(Some(&params_box));
+    hbox.append(&params_scroll);
+
+    // --- Right panel: buttons + plot/console ---
+    let right_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    right_box.set_hexpand(true);
+    right_box.set_vexpand(true);
+
+    // Method selector row
+    let method_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    let method_label = gtk4::Label::new(Some("Method:"));
+    method_label.set_margin_end(4);
+    let ga_toggle = gtk4::ToggleButton::with_label("GA");
+    ga_toggle.set_active(true);
+    let ppo_toggle = gtk4::ToggleButton::with_label("PPO");
+    ppo_toggle.set_group(Some(&ga_toggle));
+    method_row.append(&method_label);
+    method_row.append(&ga_toggle);
+    method_row.append(&ppo_toggle);
+
+    // Wire method toggles to show/hide Neural vs GA param sections
+    {
+        let neural_box = neural_box.clone();
+        let ga_box = ga_box.clone();
+        ppo_toggle.connect_toggled(move |btn| {
+            if btn.is_active() {
+                neural_box.set_visible(true);
+                ga_box.set_visible(false);
+            }
+        });
+    }
+    {
+        let neural_box = neural_box.clone();
+        let ga_box = ga_box.clone();
+        ga_toggle.connect_toggled(move |btn| {
+            if btn.is_active() {
+                neural_box.set_visible(false);
+                ga_box.set_visible(true);
+            }
+        });
+    }
+
+    // Button row
+    let btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let start_btn = gtk4::Button::with_label("Start Training");
+    let stop_btn = gtk4::Button::with_label("Stop");
+    let graphs_toggle = gtk4::ToggleButton::with_label("Graphs");
+    graphs_toggle.set_active(true);
+    let console_toggle = gtk4::ToggleButton::with_label("Console");
+    console_toggle.set_group(Some(&graphs_toggle));
+    let preview_toggle = gtk4::ToggleButton::with_label("Preview");
+    preview_toggle.set_tooltip_text(Some("Run a visual simulation with current weights"));
+    preview_toggle.set_group(Some(&graphs_toggle));
+    let close_btn = gtk4::Button::with_label("Close");
+    btn_row.append(&method_row);
+    btn_row.append(&start_btn);
+    btn_row.append(&stop_btn);
+    btn_row.append(&graphs_toggle);
+    btn_row.append(&console_toggle);
+    btn_row.append(&preview_toggle);
+    btn_row.append(&close_btn);
+    right_box.append(&btn_row);
+
+    // Plot area
+    let plot_metrics: Rc<RefCell<TrainingMetrics>> = Rc::new(RefCell::new(TrainingMetrics::default()));
+    let ga_mode_flag: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    let plot_area = gtk4::DrawingArea::new();
+    plot_area.set_vexpand(true);
+    plot_area.set_hexpand(true);
+    {
+        let metrics_for_draw = Rc::clone(&plot_metrics);
+        let ga_mode = Rc::clone(&ga_mode_flag);
+        plot_area.set_draw_func(move |_area, cr, width, height| {
+            let m = metrics_for_draw.borrow();
+            if ga_mode.get() {
+                draw_ga_training_plot(cr, width as f64, height as f64, &m);
+            } else {
+                draw_simulation_training_plot(cr, width as f64, height as f64, &m);
+            }
+        });
+    }
+
+    // Console
+    let text_view = gtk4::TextView::new();
+    text_view.set_editable(false);
+    text_view.set_monospace(true);
+    text_view.set_wrap_mode(gtk4::WrapMode::None);
+    let buffer = text_view.buffer();
+
+    let scroll = gtk4::ScrolledWindow::new();
+    scroll.set_child(Some(&text_view));
+    scroll.set_vexpand(true);
+    scroll.set_hexpand(true);
+    scroll.set_min_content_height(300);
+
+    // Preview simulation state: (bar_pos, fish_pos, bar_top, bar_bottom, progress, action_pressing, episode, step)
+    let preview_state: Rc<RefCell<(f32, f32, f32, f32, f32, bool, u32, u32)>> =
+        Rc::new(RefCell::new((0.5, 0.5, 0.625, 0.375, 0.0, false, 0, 0)));
+
+    // Preview DrawingArea
+    let preview_area = gtk4::DrawingArea::new();
+    preview_area.set_vexpand(true);
+    preview_area.set_hexpand(true);
+    {
+        let state = Rc::clone(&preview_state);
+        preview_area.set_draw_func(move |_area, cr, width, height| {
+            let s = state.borrow();
+            draw_simulation_preview(cr, width as f64, height as f64, &s);
+        });
+    }
+
+    // Stack to switch between plot, console, and preview
+    let view_stack = gtk4::Stack::new();
+    view_stack.set_vexpand(true);
+    view_stack.set_hexpand(true);
+    view_stack.add_named(&plot_area, Some("plot"));
+    view_stack.add_named(&scroll, Some("console"));
+    view_stack.add_named(&preview_area, Some("preview"));
+    view_stack.set_visible_child_name("plot");
+    right_box.append(&view_stack);
+
+    hbox.append(&right_box);
+    dialog.set_child(Some(&hbox));
+
+    // Stop flags
+    let training_stop_flag: Rc<RefCell<Option<Arc<AtomicBool>>>> = Rc::new(RefCell::new(None));
+    let preview_stop_flag: Rc<RefCell<Option<Arc<AtomicBool>>>> = Rc::new(RefCell::new(None));
+
+    // Helper: stop preview simulation if running
+    let stop_preview = {
+        let preview_stop = Rc::clone(&preview_stop_flag);
+        move || {
+            if let Some(flag) = preview_stop.borrow().as_ref() {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    };
+
+    // Graphs toggle: show plot view, stop preview
+    {
+        let view_stack = view_stack.clone();
+        let stop_preview = stop_preview.clone();
+        graphs_toggle.connect_toggled(move |btn| {
+            if btn.is_active() {
+                stop_preview();
+                view_stack.set_visible_child_name("plot");
+            }
+        });
+    }
+
+    // Console toggle: show console view, stop preview
+    {
+        let view_stack = view_stack.clone();
+        let stop_preview = stop_preview.clone();
+        console_toggle.connect_toggled(move |btn| {
+            if btn.is_active() {
+                stop_preview();
+                view_stack.set_visible_child_name("console");
+            }
+        });
+    }
+
+    // Close button
+    {
+        let dialog = dialog.clone();
+        let stop = Rc::clone(&training_stop_flag);
+        let stop_preview = stop_preview.clone();
+        close_btn.connect_clicked(move |_| {
+            if let Some(flag) = stop.borrow().as_ref() {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            stop_preview();
+            dialog.close();
+        });
+    }
+
+    // Clone SpinButtons for preview (before Start Training moves them)
+    let sp_gravity_p = sp_gravity.clone();
+    let sp_thrust_p = sp_thrust.clone();
+    let sp_damping_p = sp_damping.clone();
+    let sp_max_vel_p = sp_max_vel.clone();
+    let sp_fish_min_trip_p = sp_fish_min_trip.clone();
+    let sp_fish_max_trip_p = sp_fish_max_trip.clone();
+    let sp_fish_min_pause_p = sp_fish_min_pause.clone();
+    let sp_fish_max_pause_p = sp_fish_max_pause.clone();
+    let sp_fish_min_move_p = sp_fish_min_move.clone();
+    let sp_fish_max_move_p = sp_fish_max_move.clone();
+    let sp_bar_size_p = sp_bar_size.clone();
+    let sp_gain_p = sp_gain.clone();
+    let sp_drain_p = sp_drain.clone();
+    let sp_catch_p = sp_catch.clone();
+    let sp_max_steps_p = sp_max_steps.clone();
+    let sp_lr_p = sp_lr.clone();
+    let sp_gamma_p = sp_gamma.clone();
+    let sp_entropy_p = sp_entropy.clone();
+    let sp_switch_pen_p = sp_switch_pen.clone();
+    let sp_dir_pen_p = sp_dir_pen.clone();
+    let sp_hold_frames_p = sp_hold_frames.clone();
+
+    // Start Training button
+    {
+        let start_btn_ref = start_btn.clone();
+        let start_btn_inner = start_btn.clone();
+        let plot_metrics = Rc::clone(&plot_metrics);
+        let plot_area = plot_area.clone();
+        let buffer = buffer.clone();
+        let text_view = text_view.clone();
+        let dialog_for_result = dialog.clone();
+        let training_stop_flag = Rc::clone(&training_stop_flag);
+        let model_path = model_path.clone();
+        let _annotator_state = Rc::clone(&annotator_state);
+        let ga_toggle_for_start = ga_toggle.clone();
+        let ga_mode_flag = Rc::clone(&ga_mode_flag);
+
+        start_btn_ref.connect_clicked(move |_| {
+            let use_ga = ga_toggle_for_start.is_active();
+            ga_mode_flag.set(use_ga);
+
+            // Read current SpinButton values
+            let sim_cfg = crate::config::SimulationConfig {
+                gravity: sp_gravity.value() as f32,
+                thrust: sp_thrust.value() as f32,
+                damping: sp_damping.value() as f32,
+                max_velocity: sp_max_vel.value() as f32,
+                bounce: sp_bounce.value() as f32,
+                fish_min_trip_secs: sp_fish_min_trip.value() as f32,
+                fish_max_trip_secs: sp_fish_max_trip.value() as f32,
+                fish_min_pause_secs: sp_fish_min_pause.value() as f32,
+                fish_max_pause_secs: sp_fish_max_pause.value() as f32,
+                fish_min_move: sp_fish_min_move.value() as f32,
+                fish_max_move: sp_fish_max_move.value() as f32,
+                bar_size: sp_bar_size.value() as f32,
+                progress_gain: sp_gain.value() as f32,
+                progress_drain: sp_drain.value() as f32,
+                catch_threshold: sp_catch.value() as f32,
+                num_episodes: sp_episodes.value() as u32,
+                max_steps_per_episode: sp_max_steps.value() as u32,
+                target_reward: sp_target_rew.value() as f32,
+                target_window: sp_window.value() as u32,
+                steps_per_second: 30.0,
+                ga_population: sp_ga_pop.value() as u32,
+                ga_generations: sp_ga_gen.value() as u32,
+                ga_eval_episodes: sp_ga_eval.value() as u32,
+                ga_elitism: sp_ga_elite.value() as u32,
+                ga_mutation_rate: sp_ga_mut_rate.value() as f32,
+                ga_mutation_scale: sp_ga_mut_scale.value() as f32,
+                ga_crossover_rate: sp_ga_cross.value() as f32,
+                ga_immigrant_rate: sp_ga_immig.value() as f32,
+                reward_progress_gain: sp_rew_prog_gain.value() as f32,
+                reward_progress_loss: sp_rew_prog_loss.value() as f32,
+                reward_catch_bonus: sp_rew_catch.value() as f32,
+                reward_fail_penalty: sp_rew_fail.value() as f32,
+                input_lag_frames: sp_input_lag.value() as u32,
+                observation_noise: sp_obs_noise.value() as f32,
+                ..crate::config::SimulationConfig::default()
+            };
+
+            let neural_cfg = crate::config::NeuralConfig {
+                gamma: sp_gamma.value() as f32,
+                entropy_coeff: sp_entropy.value() as f32,
+                action_switch_penalty: sp_switch_pen.value() as f32,
+                wrong_direction_penalty: sp_dir_pen.value() as f32,
+                min_hold_frames: sp_hold_frames.value() as u32,
+                ..crate::config::NeuralConfig::default()
+            };
+
+            let training_cfg = crate::config::TrainingConfig {
+                learning_rate: sp_lr.value() as f32,
+                ..crate::config::TrainingConfig::default()
+            };
+
+            // Persist to config.toml
+            if let Ok(mut cfg) = crate::config::Config::load(std::path::PathBuf::from("config.toml")) {
+                cfg.simulation = sim_cfg.clone();
+                cfg.neural.gamma = neural_cfg.gamma;
+                cfg.neural.entropy_coeff = neural_cfg.entropy_coeff;
+                cfg.neural.action_switch_penalty = neural_cfg.action_switch_penalty;
+                cfg.neural.wrong_direction_penalty = neural_cfg.wrong_direction_penalty;
+                cfg.neural.min_hold_frames = neural_cfg.min_hold_frames;
+                cfg.training.learning_rate = training_cfg.learning_rate;
+                let _ = cfg.save("config.toml");
+            }
+
+            // Clear previous metrics
+            {
+                let mut m = plot_metrics.borrow_mut();
+                *m = TrainingMetrics::default();
+            }
+            plot_area.queue_draw();
+
+            start_btn_inner.set_sensitive(false);
+
+            let (tx, rx) = async_channel::bounded::<crate::brain::simulation::SimTrainingMsg>(256);
+
+            let stop = Arc::new(AtomicBool::new(false));
+            *training_stop_flag.borrow_mut() = Some(Arc::clone(&stop));
+
+            let model_path = model_path.clone();
+            if use_ga {
+                // GA overwrites existing weights — warn if model file exists
+                let file_exists = std::path::Path::new(&model_path).exists();
+                let launch_ga = {
+                    let model_path = model_path.clone();
+                    let buffer = buffer.clone();
+                    let sim_cfg = sim_cfg.clone();
+                    move |tx: async_channel::Sender<crate::brain::simulation::SimTrainingMsg>,
+                          stop: Arc<AtomicBool>| {
+                        {
+                            let mut end = buffer.end_iter();
+                            buffer.insert(&mut end, &format!(
+                                "> Starting GA pre-training (pop={}, gen={})...\n",
+                                sim_cfg.ga_population, sim_cfg.ga_generations,
+                            ));
+                        }
+                        let model_path = model_path.clone();
+                        let sim_cfg = sim_cfg.clone();
+                        std::thread::spawn(move || {
+                            crate::brain::simulation::run_ga_pretraining(
+                                model_path,
+                                sim_cfg,
+                                tx,
+                                stop,
+                            );
+                        });
+                    }
+                };
+
+                if file_exists {
+                    // Show overwrite confirmation dialog
+                    let start_btn_cancel = start_btn_inner.clone();
+                    #[allow(deprecated)]
+                    let confirm = gtk4::MessageDialog::new(
+                        Some(&dialog_for_result),
+                        gtk4::DialogFlags::MODAL | gtk4::DialogFlags::DESTROY_WITH_PARENT,
+                        gtk4::MessageType::Warning,
+                        gtk4::ButtonsType::YesNo,
+                        &format!(
+                            "GA training will overwrite existing weights in:\n{}\n\nPPO progress will be lost. Continue?",
+                            model_path,
+                        ),
+                    );
+                    let ga_started = Rc::new(Cell::new(false));
+                    let ga_started_ref = Rc::clone(&ga_started);
+                    #[allow(deprecated)]
+                    confirm.connect_response(move |dlg, resp| {
+                        dlg.close();
+                        if resp == gtk4::ResponseType::Yes {
+                            ga_started_ref.set(true);
+                            launch_ga(tx.clone(), stop.clone());
+                        } else if !ga_started.get() {
+                            // Only restore buttons if GA wasn't started
+                            // (dialog close after Yes triggers another response)
+                            start_btn_cancel.set_sensitive(true);
+                        }
+                    });
+                    confirm.show();
+                } else {
+                    launch_ga(tx, stop);
+                }
+            } else {
+                {
+                    let mut end = buffer.end_iter();
+                    buffer.insert(&mut end, &format!(
+                        "> Starting PPO pre-training ({} episodes, lr={})...\n",
+                        sim_cfg.num_episodes, training_cfg.learning_rate,
+                    ));
+                }
+                std::thread::spawn(move || {
+                    crate::brain::simulation::run_pretraining(
+                        model_path,
+                        sim_cfg,
+                        neural_cfg,
+                        training_cfg,
+                        tx,
+                        stop,
+                    );
+                });
+            };
+
+            // Poll training messages
+            let plot_metrics = Rc::clone(&plot_metrics);
+            let plot_area = plot_area.clone();
+            let dialog_for_popup = dialog_for_result.clone();
+            let start_btn_done = start_btn_inner.clone();
+            let buffer_poll = buffer.clone();
+            let text_view_poll = text_view.clone();
+            glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
+                while let Ok(msg) = rx.try_recv() {
+                    match msg {
+                        crate::brain::simulation::SimTrainingMsg::Log(text) => {
+                            insert_ansi(&buffer_poll, &format!("> {}\n", text));
+                            let mark = buffer_poll.create_mark(None, &buffer_poll.end_iter(), false);
+                            text_view_poll.scroll_mark_onscreen(&mark);
+                            buffer_poll.delete_mark(&mark);
+                        }
+                        crate::brain::simulation::SimTrainingMsg::Episode {
+                            episode,
+                            mean_reward,
+                            progress_reached,
+                            clicks,
+                            policy_loss,
+                            entropy,
+                        } => {
+                            let mut m = plot_metrics.borrow_mut();
+                            m.epochs.push(episode as f64);
+                            m.columns.entry("mean_reward".to_string()).or_default().push(mean_reward as f64);
+                            m.columns.entry("progress_reached".to_string()).or_default().push(progress_reached as f64);
+                            m.columns.entry("policy_loss".to_string()).or_default().push(policy_loss as f64);
+                            m.columns.entry("clicks".to_string()).or_default().push(clicks as f64);
+                            m.columns.entry("entropy".to_string()).or_default().push(entropy as f64);
+
+                            // Compute rolling averages (window=50) for smoother trend lines
+                            let window = 50;
+                            for (raw_key, avg_key) in &[
+                                ("mean_reward", "reward_avg"),
+                                ("progress_reached", "progress_avg"),
+                                ("clicks", "clicks_avg"),
+                            ] {
+                                if let Some(raw) = m.columns.get(*raw_key) {
+                                    let n = raw.len();
+                                    let start = n.saturating_sub(window);
+                                    let slice = &raw[start..n];
+                                    let avg = slice.iter().sum::<f64>() / slice.len() as f64;
+                                    m.columns.entry(avg_key.to_string()).or_default().push(avg);
+                                }
+                            }
+
+                            plot_area.queue_draw();
+                        }
+                        crate::brain::simulation::SimTrainingMsg::Complete {
+                            success,
+                            episodes_completed,
+                            final_mean_reward,
+                            training_time_secs,
+                            model_path,
+                        } => {
+                            start_btn_done.set_sensitive(true);
+
+                            let (title, body) = if success {
+                                let mins = (training_time_secs / 60.0).floor() as u32;
+                                let secs = (training_time_secs % 60.0).round() as u32;
+                                let body = format!(
+                                    "Episodes: {}\n\
+                                     Training time: {}m {}s\n\n\
+                                     Final mean reward: {:.4}\n\n\
+                                     Model saved: {}",
+                                    episodes_completed, mins, secs,
+                                    final_mean_reward,
+                                    model_path,
+                                );
+                                ("Pre-Training Complete", body)
+                            } else {
+                                ("Pre-Training Failed", "Training did not complete successfully.".to_string())
+                            };
+
+                            // Desktop notification
+                            let notif_body = body.replace('\n', " | ");
+                            let _ = std::process::Command::new("notify-send")
+                                .args(["--app-name=idlefishing", "--icon=dialog-information", title, &notif_body])
+                                .spawn();
+
+                            // GTK popup
+                            #[allow(deprecated)]
+                            let popup = gtk4::MessageDialog::new(
+                                Some(&dialog_for_popup),
+                                gtk4::DialogFlags::MODAL | gtk4::DialogFlags::DESTROY_WITH_PARENT,
+                                if success { gtk4::MessageType::Info } else { gtk4::MessageType::Error },
+                                gtk4::ButtonsType::Ok,
+                                &format!("{}\n\n{}", title, body),
+                            );
+                            #[allow(deprecated)]
+                            popup.connect_response(|dlg, _| dlg.close());
+                            popup.show();
+
+                            return glib::ControlFlow::Break;
+                        }
+                    }
+                }
+                glib::ControlFlow::Continue
+            });
+        });
+    }
+
+    // Stop button
+    {
+        let stop_flag = Rc::clone(&training_stop_flag);
+        stop_btn.connect_clicked(move |_btn| {
+            if let Some(flag) = stop_flag.borrow().as_ref() {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+    }
+
+    // Preview toggle: start/stop visual simulation
+    {
+        let view_stack = view_stack.clone();
+        let preview_state = Rc::clone(&preview_state);
+        let preview_area = preview_area.clone();
+        let preview_stop = Rc::clone(&preview_stop_flag);
+        let model_path = model_path.clone();
+        preview_toggle.connect_toggled(move |btn| {
+            if btn.is_active() {
+                // Start preview — switch to preview view and launch sim
+                view_stack.set_visible_child_name("preview");
+
+                // Stop any previous preview
+                if let Some(flag) = preview_stop.borrow().as_ref() {
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+
+                // Read current sim params from SpinButtons
+                let sim_cfg = crate::config::SimulationConfig {
+                    gravity: sp_gravity_p.value() as f32,
+                    thrust: sp_thrust_p.value() as f32,
+                    damping: sp_damping_p.value() as f32,
+                    max_velocity: sp_max_vel_p.value() as f32,
+                    fish_min_trip_secs: sp_fish_min_trip_p.value() as f32,
+                    fish_max_trip_secs: sp_fish_max_trip_p.value() as f32,
+                    fish_min_pause_secs: sp_fish_min_pause_p.value() as f32,
+                    fish_max_pause_secs: sp_fish_max_pause_p.value() as f32,
+                    fish_min_move: sp_fish_min_move_p.value() as f32,
+                    fish_max_move: sp_fish_max_move_p.value() as f32,
+                    bar_size: sp_bar_size_p.value() as f32,
+                    progress_gain: sp_gain_p.value() as f32,
+                    progress_drain: sp_drain_p.value() as f32,
+                    catch_threshold: sp_catch_p.value() as f32,
+                    num_episodes: 0,
+                    max_steps_per_episode: sp_max_steps_p.value() as u32,
+                    target_reward: 0.0,
+                    target_window: 0,
+                    steps_per_second: 30.0,
+                    ..Default::default()
+                };
+
+                let neural_cfg = crate::config::NeuralConfig {
+                    gamma: sp_gamma_p.value() as f32,
+                    entropy_coeff: sp_entropy_p.value() as f32,
+                    action_switch_penalty: sp_switch_pen_p.value() as f32,
+                    wrong_direction_penalty: sp_dir_pen_p.value() as f32,
+                    min_hold_frames: sp_hold_frames_p.value() as u32,
+                    ..crate::config::NeuralConfig::default()
+                };
+                let training_cfg = crate::config::TrainingConfig {
+                    learning_rate: sp_lr_p.value() as f32,
+                    ..crate::config::TrainingConfig::default()
+                };
+
+                let (tx, rx) = async_channel::bounded::<(f32, f32, f32, f32, f32, bool, u32, u32)>(4);
+
+                let stop = Arc::new(AtomicBool::new(false));
+                *preview_stop.borrow_mut() = Some(Arc::clone(&stop));
+
+                let model_path = model_path.clone();
+                let steps_per_second = sim_cfg.steps_per_second;
+
+                // Background thread: run simulation at real-time speed
+                std::thread::spawn(move || {
+                    let brain_config = crate::config::BrainConfig {
+                        active: "neural".to_string(),
+                        model_path,
+                    };
+                    let mut brain = crate::brain::neural::NeuralBrain::new(
+                        &brain_config, &neural_cfg, &training_cfg,
+                    );
+                    let mut sim = crate::brain::simulation::SimEnvironment::new(&sim_cfg);
+                    let step_duration = std::time::Duration::from_secs_f64(1.0 / steps_per_second as f64);
+
+                    let mut episode = 0_u32;
+                    loop {
+                        if stop.load(std::sync::atomic::Ordering::Relaxed) { break; }
+                        episode += 1;
+                        sim.reset();
+                        let mut step_count = 0_u32;
+
+                        for _ in 0..sim_cfg.max_steps_per_episode {
+                            if stop.load(std::sync::atomic::Ordering::Relaxed) { return; }
+                            step_count += 1;
+
+                            let input = sim.to_skill_check_input();
+                            let action = brain.decide(&input);
+                            let pressing = action == crate::brain::Action::Press;
+                            let (_, done) = sim.step(pressing);
+
+                            let half = sim_cfg.bar_size / 2.0;
+                            let bar_top = (sim.bar_position + half).min(1.0);
+                            let bar_bottom = (sim.bar_position - half).max(0.0);
+                            let bar_center = (bar_top + bar_bottom) / 2.0;
+
+                            let _ = tx.try_send((
+                                bar_center, sim.fish_position,
+                                bar_top, bar_bottom,
+                                sim.progress, pressing, episode, step_count,
+                            ));
+
+                            std::thread::sleep(step_duration);
+                            if done { break; }
+                        }
+
+                        brain.end_round();
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                    }
+                });
+
+                // Poll frame updates
+                let preview_state = Rc::clone(&preview_state);
+                let preview_area = preview_area.clone();
+                let stop_for_poll = Arc::clone(preview_stop.borrow().as_ref().unwrap());
+                glib::timeout_add_local(std::time::Duration::from_millis(33), move || {
+                    if stop_for_poll.load(std::sync::atomic::Ordering::Relaxed) {
+                        return glib::ControlFlow::Break;
+                    }
+                    let mut latest = None;
+                    while let Ok(frame) = rx.try_recv() {
+                        latest = Some(frame);
+                    }
+                    if let Some(frame) = latest {
+                        *preview_state.borrow_mut() = frame;
+                        preview_area.queue_draw();
+                    }
+                    glib::ControlFlow::Continue
+                });
+            } else {
+                // Toggled off — stop preview (Graphs toggle will handle view switch)
+                if let Some(flag) = preview_stop.borrow().as_ref() {
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        });
+    }
+
+    dialog.present();
+}
+
+// ---------------------------------------------------------------------------
 // Collection Dialog
 // ---------------------------------------------------------------------------
 
@@ -4004,10 +5109,6 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
     let human_override_tx: Rc<RefCell<Option<std::sync::mpsc::Sender<bool>>>> =
         Rc::new(RefCell::new(None));
 
-    // Standalone input client for Agent click-to-fish (works without pipeline)
-    let agent_input: Rc<RefCell<Option<crate::input::InputClient>>> =
-        Rc::new(RefCell::new(None));
-
     // Draw callback
     {
         let state = Rc::clone(&state);
@@ -4020,11 +5121,9 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
     {
         let state_press = Rc::clone(&state);
         let human_tx_press = Rc::clone(&human_override_tx);
-        let input_press = Rc::clone(&agent_input);
         let da_press = drawing_area.clone();
         let state_release = Rc::clone(&state);
         let human_tx_release = Rc::clone(&human_override_tx);
-        let input_release = Rc::clone(&agent_input);
         let da_release = drawing_area.clone();
         let gesture = gtk4::GestureClick::new();
         gesture.set_button(1); // left click only
@@ -4034,17 +5133,8 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                 return;
             }
             drop(st);
-            // Lazy-init input client
-            let mut inp = input_press.borrow_mut();
-            if inp.is_none() {
-                let cfg = crate::config::Config::load(PathBuf::from("config.toml"))
-                    .unwrap_or_default();
-                *inp = crate::input::InputClient::new(&cfg.overlay.window_title).ok();
-            }
-            if let Some(ref mut client) = *inp {
-                let _ = client.press();
-            }
-            // Also feed brain override channel (when pipeline is running)
+            // Feed brain override channel — the runtime dispatches the actual
+            // press/release via brain.human_action(), so no InputClient here.
             if let Some(ref tx) = *human_tx_press.borrow() {
                 let _ = tx.send(true);
             }
@@ -4058,9 +5148,6 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                 return;
             }
             drop(st);
-            if let Some(ref mut client) = *input_release.borrow_mut() {
-                let _ = client.release();
-            }
             if let Some(ref tx) = *human_tx_release.borrow() {
                 let _ = tx.send(false);
             }
@@ -4552,6 +5639,7 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
         let model_menu_btn_ref = model_menu_btn.clone();
         let model_popover_ref = model_popover.clone();
         let window_ref = window.clone();
+        let annotator_state = Rc::clone(&state);
         model_popover.connect_show(move |_popover| {
             // Clear previous children
             while let Some(child) = model_list_box.first_child() {
@@ -4582,13 +5670,21 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
 
                 let select_btn = gtk4::Button::with_label(&fname);
                 select_btn.set_hexpand(true);
-                if entry_path.to_string_lossy() == current_model || format!("{}", entry_path.display()) == current_model {
+                let is_active = entry_path.to_string_lossy() == current_model
+                    || format!("{}", entry_path.display()) == current_model;
+                if is_active {
                     select_btn.add_css_class("suggested-action");
                 }
+                let train_btn = gtk4::Button::with_label("\u{25B6}");
+                train_btn.set_tooltip_text(Some("Train this model"));
+                let rename_btn = gtk4::Button::with_label("\u{270E}");
+                rename_btn.set_tooltip_text(Some("Rename this model"));
                 let delete_btn = gtk4::Button::with_label("\u{00d7}");
                 delete_btn.set_tooltip_text(Some("Delete this model file"));
 
                 row.append(&select_btn);
+                row.append(&train_btn);
+                row.append(&rename_btn);
                 row.append(&delete_btn);
                 model_list_box.append(&row);
 
@@ -4610,10 +5706,133 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                     });
                 }
 
+                // Train handler: select model + open simulation dialog
+                {
+                    let entry_path = entry_path.clone();
+                    let menu_btn = model_menu_btn_ref.clone();
+                    let popover = model_popover_ref.clone();
+                    let fname = fname.clone();
+                    let window_for_train = window_ref.clone();
+                    let annotator_state_for_train = Rc::clone(&annotator_state);
+                    train_btn.connect_clicked(move |_| {
+                        let model_path = format!("{}", entry_path.display());
+                        // Select this model in config
+                        if let Ok(mut cfg) = crate::config::Config::load(PathBuf::from("config.toml")) {
+                            cfg.brain.model_path = model_path.clone();
+                            let _ = cfg.save("config.toml");
+                        }
+                        menu_btn.set_label(&fname);
+                        popover.popdown();
+
+                        open_simulation_dialog(
+                            &window_for_train,
+                            model_path,
+                            Rc::clone(&annotator_state_for_train),
+                        );
+                    });
+                }
+
+                // Rename handler: replaces row content with inline edit
+                {
+                    let entry_path = entry_path.clone();
+                    let menu_btn = model_menu_btn_ref.clone();
+                    let popover = model_popover_ref.clone();
+                    let row_ref = row.clone();
+                    let select_btn_ref = select_btn.clone();
+                    let rename_btn_ref = rename_btn.clone();
+                    let delete_btn_ref = delete_btn.clone();
+                    rename_btn.connect_clicked(move |_| {
+                        // Hide normal row content
+                        select_btn_ref.set_visible(false);
+                        rename_btn_ref.set_visible(false);
+                        delete_btn_ref.set_visible(false);
+
+                        // Stem without .safetensors extension
+                        let stem = entry_path.file_stem()
+                            .unwrap_or_default().to_string_lossy().into_owned();
+
+                        let entry = gtk4::Entry::new();
+                        entry.set_text(&stem);
+                        entry.set_hexpand(true);
+                        let save_btn = gtk4::Button::with_label("Save");
+                        let cancel_btn = gtk4::Button::with_label("Cancel");
+
+                        row_ref.append(&entry);
+                        row_ref.append(&save_btn);
+                        row_ref.append(&cancel_btn);
+                        entry.grab_focus();
+
+                        // Cancel: restore original row
+                        {
+                            let select_btn = select_btn_ref.clone();
+                            let rename_btn = rename_btn_ref.clone();
+                            let delete_btn = delete_btn_ref.clone();
+                            let entry_ref = entry.clone();
+                            let save_ref = save_btn.clone();
+                            let cancel_ref = cancel_btn.clone();
+                            let row = row_ref.clone();
+                            cancel_btn.connect_clicked(move |_| {
+                                row.remove(&entry_ref);
+                                row.remove(&save_ref);
+                                row.remove(&cancel_ref);
+                                select_btn.set_visible(true);
+                                rename_btn.set_visible(true);
+                                delete_btn.set_visible(true);
+                            });
+                        }
+
+                        // Save: rename file on disk, update config if active
+                        {
+                            let entry_path = entry_path.clone();
+                            let menu_btn = menu_btn.clone();
+                            let popover = popover.clone();
+                            save_btn.connect_clicked(move |_| {
+                                let new_stem = entry.text().to_string().trim().to_string();
+                                if new_stem.is_empty() {
+                                    return;
+                                }
+                                let new_name = if new_stem.ends_with(".safetensors") {
+                                    new_stem
+                                } else {
+                                    format!("{}.safetensors", new_stem)
+                                };
+                                let new_path = entry_path.parent()
+                                    .unwrap_or(std::path::Path::new("models/brains"))
+                                    .join(&new_name);
+
+                                if new_path == entry_path {
+                                    popover.popdown();
+                                    popover.popup();
+                                    return;
+                                }
+
+                                if let Err(e) = std::fs::rename(&entry_path, &new_path) {
+                                    tracing::warn!("Failed to rename model: {:#}", e);
+                                    return;
+                                }
+
+                                // Update config if this was the active model
+                                let old_path_str = format!("{}", entry_path.display());
+                                if let Ok(mut cfg) = crate::config::Config::load(PathBuf::from("config.toml")) {
+                                    if cfg.brain.model_path == old_path_str {
+                                        cfg.brain.model_path = format!("{}", new_path.display());
+                                        let _ = cfg.save("config.toml");
+                                    }
+                                }
+                                menu_btn.set_label(&new_name);
+                                // Refresh list
+                                popover.popdown();
+                                popover.popup();
+                            });
+                        }
+                    });
+                }
+
                 // Delete handler with confirmation
                 {
                     let entry_path = entry_path.clone();
                     let window_ref = window_ref.clone();
+                    let menu_btn = model_menu_btn_ref.clone();
                     let popover = model_popover_ref.clone();
                     delete_btn.connect_clicked(move |_| {
                         let fname = entry_path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -4627,14 +5846,26 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                         );
                         let entry_path = entry_path.clone();
                         let popover = popover.clone();
+                        let menu_btn = menu_btn.clone();
                         #[allow(deprecated)]
                         confirm.connect_response(move |dlg, resp| {
                             if resp == gtk4::ResponseType::Yes {
+                                // Check if this was the active model
+                                let was_active = crate::config::Config::load(PathBuf::from("config.toml"))
+                                    .map(|c| c.brain.model_path == format!("{}", entry_path.display()))
+                                    .unwrap_or(false);
+
                                 if let Err(e) = std::fs::remove_file(&entry_path) {
                                     tracing::warn!("Failed to delete model file: {:#}", e);
                                 }
-                                // Close popover so it refreshes on next open
+
+                                if was_active {
+                                    menu_btn.set_label("(none)");
+                                }
+
+                                // Refresh list
                                 popover.popdown();
+                                popover.popup();
                             }
                             dlg.close();
                         });
@@ -4649,6 +5880,8 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
     {
         let model_menu_btn_ref = model_menu_btn.clone();
         let model_popover_ref = model_popover.clone();
+        let window_for_new = window.clone();
+        let annotator_state_for_new = Rc::clone(&state);
         new_model_btn.connect_clicked(move |_| {
             // Add an entry row with a text field inline
             let parent_box = model_pop_box.clone();
@@ -4665,6 +5898,8 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
             let popover = model_popover_ref.clone();
             let inline_box_ref = inline_box.clone();
             let parent_box_ref = parent_box.clone();
+            let window_for_confirm = window_for_new.clone();
+            let annotator_state_for_confirm = Rc::clone(&annotator_state_for_new);
             confirm_btn.connect_clicked(move |_| {
                 let name = entry.text().to_string().trim().to_string();
                 if name.is_empty() {
@@ -4677,8 +5912,10 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                     format!("{}.safetensors", name)
                 };
                 let model_path = format!("models/brains/{}", name);
+                // Update config to point to the new model path
+                let _ = std::fs::create_dir_all("models/brains");
                 if let Ok(mut cfg) = crate::config::Config::load(PathBuf::from("config.toml")) {
-                    cfg.brain.model_path = model_path;
+                    cfg.brain.model_path = model_path.clone();
                     if let Err(e) = cfg.save("config.toml") {
                         tracing::warn!("Failed to save new model path: {:#}", e);
                     }
@@ -4686,6 +5923,13 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                 menu_btn.set_label(&name);
                 parent_box_ref.remove(&inline_box_ref);
                 popover.popdown();
+
+                // Open simulation pre-training dialog (weights saved on completion)
+                open_simulation_dialog(
+                    &window_for_confirm,
+                    model_path,
+                    Rc::clone(&annotator_state_for_confirm),
+                );
             });
         });
     }
@@ -4767,7 +6011,7 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
     // the draw_agent_page layout where Live Stats starts at width/2 + 20px.
     let agent_controls_wrapper = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     agent_controls_wrapper.set_valign(gtk4::Align::Start);
-    agent_controls_wrapper.set_margin_top(160);
+    agent_controls_wrapper.set_margin_top(240);
     agent_controls_wrapper.set_visible(false);
 
     let agent_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
@@ -4815,6 +6059,34 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
             let val = s.value() as f32;
             if let Ok(mut cfg) = crate::config::Config::load(PathBuf::from("config.toml")) {
                 cfg.controller.waiting_for_bite_timeout = val;
+                let _ = cfg.save(PathBuf::from("config.toml"));
+            }
+        });
+
+        agent_controls.append(&label);
+        agent_controls.append(&scale);
+    }
+
+    // Smoothing slider
+    {
+        let vis_cfg = crate::config::Config::load(PathBuf::from("config.toml"))
+            .map(|c| c.vision)
+            .unwrap_or_default();
+
+        let label = gtk4::Label::new(Some("Smoothing"));
+        label.set_halign(gtk4::Align::Start);
+        label.set_tooltip_text(Some(
+            "Position smoothing level. 0% = raw CNN output, 100% = maximum smoothing. Takes effect on pipeline restart.",
+        ));
+        let scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.0, 100.0, 1.0);
+        scale.set_value(vis_cfg.smoothing as f64);
+        scale.set_draw_value(true);
+        scale.set_value_pos(gtk4::PositionType::Right);
+
+        scale.connect_value_changed(move |s| {
+            let val = s.value() as f32;
+            if let Ok(mut cfg) = crate::config::Config::load(PathBuf::from("config.toml")) {
+                cfg.vision.smoothing = val;
                 let _ = cfg.save(PathBuf::from("config.toml"));
             }
         });
@@ -4873,10 +6145,55 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
         let human_override_tx_for_run = Rc::clone(&human_override_tx);
         let state_for_run = Rc::clone(&state);
         let da_for_run = drawing_area.clone();
+        // Shared pipeline_ready flag: set by runtime when all components are initialized.
+        let pipeline_ready_flag: Rc<RefCell<Option<Arc<std::sync::atomic::AtomicBool>>>> =
+            Rc::new(RefCell::new(None));
+        let pipeline_ready_for_timer = Rc::clone(&pipeline_ready_flag);
+        let state_for_timer = Rc::clone(&state_for_run);
+        let da_for_timer = da_for_run.clone();
+        let run_btn_for_timer = run_btn.clone();
+        // Shared agent live data for debug diagram
+        let agent_live_ref: Rc<RefCell<Option<Arc<std::sync::Mutex<crate::brain::AgentLiveData>>>>> =
+            Rc::new(RefCell::new(None));
+        let agent_live_for_timer = Rc::clone(&agent_live_ref);
+        let state_for_live_timer = Rc::clone(&state_for_run);
+        let da_for_live_timer = da_for_run.clone();
+        // Timer: ~30fps poll of agent live data for debug diagram
+        glib::timeout_add_local(std::time::Duration::from_millis(33), move || {
+            if let Some(ref arc) = *agent_live_for_timer.borrow() {
+                if let Ok(live) = arc.lock() {
+                    let mut st = state_for_live_timer.borrow_mut();
+                    if st.pipeline_running && st.training_mode == TrainingMode::Agent {
+                        st.live_data = live.clone();
+                        drop(st);
+                        da_for_live_timer.queue_draw();
+                    }
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+        // Timer: polls pipeline_ready flag to transition from Loading → Running
+        glib::timeout_add_local(std::time::Duration::from_millis(200), move || {
+            let ready = pipeline_ready_for_timer.borrow()
+                .as_ref()
+                .map_or(false, |f| f.load(std::sync::atomic::Ordering::Acquire));
+            if ready {
+                let mut st = state_for_timer.borrow_mut();
+                if st.pipeline_loading && !st.pipeline_running {
+                    st.pipeline_loading = false;
+                    st.pipeline_running = true;
+                    drop(st);
+                    run_btn_for_timer.set_label("Stop");
+                    da_for_timer.queue_draw();
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+
         run_btn.connect_toggled(move |btn| {
             if btn.is_active() {
-                btn.set_label("Stop");
-                state_for_run.borrow_mut().pipeline_running = true;
+                btn.set_label("Loading...");
+                state_for_run.borrow_mut().pipeline_loading = true;
                 da_for_run.queue_draw();
                 let flag = Arc::new(Mutex::new(false));
                 *pipeline_shutdown_ref.borrow_mut() = Some(flag.clone());
@@ -4928,6 +6245,14 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                 let (ho_tx, ho_rx) = std::sync::mpsc::channel::<bool>();
                 *human_override_tx_for_run.borrow_mut() = Some(ho_tx);
 
+                // Pipeline ready flag: runtime sets this when all components are initialized
+                let pipeline_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                *pipeline_ready_flag.borrow_mut() = Some(Arc::clone(&pipeline_ready));
+
+                // Shared live data for agent debug diagram
+                let agent_live = Arc::new(std::sync::Mutex::new(crate::brain::AgentLiveData::default()));
+                *agent_live_ref.borrow_mut() = Some(Arc::clone(&agent_live));
+
                 let handle = std::thread::Builder::new()
                     .name("pipeline-bg".into())
                     .spawn(move || {
@@ -4957,7 +6282,8 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
 
                             if let Err(e) = crate::runtime::run_async(
                                 config, otx, shutdown_watch_rx, bite_atomic, bar_atomic,
-                                profiler_flag, profiler_tx, Some(ho_rx),
+                                profiler_flag, profiler_tx, Some(ho_rx), pipeline_ready,
+                                agent_live,
                             ).await {
                                 tracing::error!("Pipeline error: {}", e);
                             }
@@ -4983,7 +6309,13 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                 *bite_conf_ref.borrow_mut() = None;
                 *bar_conf_ref.borrow_mut() = None;
                 *human_override_tx_for_run.borrow_mut() = None;
-                state_for_run.borrow_mut().pipeline_running = false;
+                *pipeline_ready_flag.borrow_mut() = None;
+                *agent_live_ref.borrow_mut() = None;
+                {
+                    let mut st = state_for_run.borrow_mut();
+                    st.pipeline_loading = false;
+                    st.pipeline_running = false;
+                }
                 da_for_run.queue_draw();
                 // Close overlay window if open
                 if let Some(win) = overlay_window_ref.borrow_mut().take() {
@@ -6412,7 +7744,7 @@ fn draw_profiler(cr: &cairo::Context, width: f64, height: f64, state: &Annotator
     let _ = cr.show_text(&format!("{}  {}", profiler.active_scalar.label(), onion_tag));
 }
 
-/// Draw the Agent training page: settings/stats at top, click-to-fish below.
+/// Draw the Agent training page: settings/stats at top, live debug diagram below.
 fn draw_agent_page(cr: &cairo::Context, width: f64, height: f64, state: &AnnotatorState) {
     let font = "monospace";
     let title_size = 16.0;
@@ -6488,11 +7820,15 @@ fn draw_agent_page(cr: &cairo::Context, width: f64, height: f64, state: &Annotat
         .unwrap_or_default();
     let model_exists = std::path::Path::new(&brain_cfg.model_path).exists();
 
+    let live = &state.live_data;
     let stats = [
         ("Model status", if model_exists { "loaded" } else { "fresh" }.to_string()),
         ("Weight file", brain_cfg.model_path.clone()),
         ("Active brain", brain_cfg.active.clone()),
-        ("Pipeline", if state.pipeline_running { "running" } else { "stopped" }.to_string()),
+        ("Pipeline", if state.pipeline_running { "running" } else if state.pipeline_loading { "loading..." } else { "stopped" }.to_string()),
+        ("FPS", format!("{:.1}", live.fps)),
+        ("Inference", format!("{:.1} ms", live.inference_ms)),
+        ("Phase", live.controller_phase.clone()),
     ];
 
     for (label, value) in &stats {
@@ -6505,48 +7841,238 @@ fn draw_agent_page(cr: &cairo::Context, width: f64, height: f64, state: &Annotat
         y2 += line_h;
     }
 
-    // --- Click-to-fish area: below settings (only when pipeline running) ---
-    let info_bottom = y.max(y2) + pad;
+    // --- Bottom half: Loading indicator or live debug diagram ---
+    // Account for GTK slider overlays (recast timeout + filter cutoff) at ~240px
+    let info_bottom = y.max(y2).max(320.0) + pad;
 
-    if state.pipeline_running {
-        let fish_y = info_bottom;
-        let fish_h = (height - fish_y).max(60.0);
+    if state.pipeline_loading && !state.pipeline_running {
+        // Loading indicator
+        let load_y = info_bottom;
+        let load_h = (height - load_y).max(60.0);
 
-        if state.agent_pressing {
-            cr.set_source_rgb(0.0, 0.55, 0.55);
-        } else {
-            cr.set_source_rgb(0.08, 0.18, 0.20);
-        }
-        cr.rectangle(0.0, fish_y, width, fish_h);
+        cr.set_source_rgb(0.10, 0.10, 0.15);
+        cr.rectangle(0.0, load_y, width, load_h);
         let _ = cr.fill();
 
-        // Border
-        cr.set_source_rgb(0.15, 0.35, 0.38);
+        cr.set_source_rgb(0.15, 0.25, 0.35);
         cr.set_line_width(2.0);
-        cr.rectangle(4.0, fish_y + 4.0, width - 8.0, fish_h - 8.0);
+        cr.rectangle(4.0, load_y + 4.0, width - 8.0, load_h - 8.0);
         let _ = cr.stroke();
 
-        // Centered label
-        let label = if state.agent_pressing { "FISHING" } else { "CLICK AND HOLD TO FISH" };
+        let label = "Loading PipeWire stream & models...";
         cr.select_font_face(font, cairo::FontSlant::Normal, cairo::FontWeight::Bold);
-        cr.set_font_size(24.0);
+        cr.set_font_size(20.0);
         let ext = match cr.text_extents(label) { Ok(e) => e, Err(_) => return };
-        let lx = (width - ext.width()) / 2.0;
-        let ly = fish_y + (fish_h + 24.0) / 2.0;
-        if state.agent_pressing {
-            cr.set_source_rgb(1.0, 1.0, 1.0);
-        } else {
-            cr.set_source_rgb(0.35, 0.6, 0.6);
-        }
-        cr.move_to(lx, ly);
+        cr.set_source_rgb(0.5, 0.6, 0.8);
+        cr.move_to((width - ext.width()) / 2.0, load_y + (load_h + 20.0) / 2.0);
         let _ = cr.show_text(label);
+    } else if state.pipeline_running {
+        // --- Live debug diagram (click-to-fish still works on this area) ---
+        let diag_y = info_bottom;
+        let diag_h = (height - diag_y).max(60.0);
 
-        // Subtitle
-        cr.set_font_size(12.0);
-        cr.set_source_rgb(0.4, 0.5, 0.5);
-        let sub = "Hold = axis press  |  Release = axis release  |  Brain learns from you";
-        let sub_ext = match cr.text_extents(sub) { Ok(e) => e, Err(_) => return };
-        cr.move_to((width - sub_ext.width()) / 2.0, ly + 28.0);
-        let _ = cr.show_text(sub);
+        // Dark blue background matching sim preview
+        cr.set_source_rgb(0.059, 0.059, 0.137);
+        cr.rectangle(0.0, diag_y, width, diag_h);
+        let _ = cr.fill();
+
+        let margin = 30.0;
+        let gauge_w = 60.0;
+        let gauge_x = width / 2.0 - gauge_w / 2.0;
+        let gauge_top = diag_y + margin;
+        let gauge_h = (diag_h - margin * 2.0).max(40.0);
+
+        // Helper: position (0..1) to pixel Y (0=bottom, 1=top of gauge)
+        let pos_to_y = |p: f32| -> f64 {
+            gauge_top + gauge_h - (p as f64 * gauge_h)
+        };
+
+        // Gauge background
+        cr.set_source_rgba(0.15, 0.15, 0.25, 1.0);
+        cr.rectangle(gauge_x, gauge_top, gauge_w, gauge_h);
+        let _ = cr.fill();
+
+        // Gauge border — pulses brighter when brain is pressing
+        if live.action_pressing {
+            cr.set_source_rgba(0.6, 0.8, 0.9, 0.9);
+        } else {
+            cr.set_source_rgba(0.4, 0.4, 0.5, 0.8);
+        }
+        cr.set_line_width(1.5);
+        cr.rectangle(gauge_x, gauge_top, gauge_w, gauge_h);
+        let _ = cr.stroke();
+
+        // Ghost overlay: raw (unfiltered) bar zone and fish dot at low opacity
+        {
+            let raw_bar_top_y = pos_to_y(live.raw_bar_top);
+            let raw_bar_bot_y = pos_to_y(live.raw_bar_bottom);
+            let raw_bar_h = raw_bar_bot_y - raw_bar_top_y;
+            // Dim yellow fill
+            cr.set_source_rgba(0.8, 0.7, 0.2, 0.15);
+            cr.rectangle(gauge_x + 2.0, raw_bar_top_y, gauge_w - 4.0, raw_bar_h);
+            let _ = cr.fill();
+            // Dim yellow border
+            cr.set_source_rgba(0.8, 0.7, 0.2, 0.3);
+            cr.set_line_width(1.0);
+            cr.rectangle(gauge_x + 2.0, raw_bar_top_y, gauge_w - 4.0, raw_bar_h);
+            let _ = cr.stroke();
+
+            // Raw fish dot: dim gold
+            let raw_fish_y = pos_to_y(live.raw_dot_position);
+            cr.set_source_rgba(0.973, 0.710, 0.0, 0.25);
+            cr.arc(gauge_x + gauge_w / 2.0, raw_fish_y, 6.0, 0.0, std::f64::consts::PI * 2.0);
+            let _ = cr.fill();
+        }
+
+        // Draw bar (catch zone) — green rectangle
+        let bar_y_top = pos_to_y(live.bar_top);
+        let bar_y_bottom = pos_to_y(live.bar_bottom);
+        let bar_h = bar_y_bottom - bar_y_top;
+        if live.action_pressing {
+            cr.set_source_rgba(0.2, 0.7, 0.3, 0.5);
+        } else {
+            cr.set_source_rgba(0.2, 0.5, 0.3, 0.4);
+        }
+        cr.rectangle(gauge_x + 2.0, bar_y_top, gauge_w - 4.0, bar_h);
+        let _ = cr.fill();
+
+        // Bar border
+        cr.set_source_rgba(0.3, 0.8, 0.4, 0.8);
+        cr.set_line_width(1.0);
+        cr.rectangle(gauge_x + 2.0, bar_y_top, gauge_w - 4.0, bar_h);
+        let _ = cr.stroke();
+
+        // Bar center line
+        let bar_center_y = pos_to_y(live.bar_position);
+        cr.set_source_rgba(0.3, 0.8, 0.4, 0.6);
+        cr.set_line_width(1.0);
+        cr.move_to(gauge_x + 4.0, bar_center_y);
+        cr.line_to(gauge_x + gauge_w - 4.0, bar_center_y);
+        let _ = cr.stroke();
+
+        // Draw fish dot — gold inside bar, red outside
+        let fish_y = pos_to_y(live.fish_position);
+        let fish_inside = live.fish_position >= live.bar_bottom && live.fish_position <= live.bar_top;
+        if fish_inside {
+            cr.set_source_rgba(0.973, 0.710, 0.0, 1.0);
+        } else {
+            cr.set_source_rgba(0.914, 0.271, 0.376, 1.0);
+        }
+        cr.arc(gauge_x + gauge_w / 2.0, fish_y, 6.0, 0.0, std::f64::consts::PI * 2.0);
+        let _ = cr.fill();
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.8);
+        cr.set_line_width(1.0);
+        cr.arc(gauge_x + gauge_w / 2.0, fish_y, 6.0, 0.0, std::f64::consts::PI * 2.0);
+        let _ = cr.stroke();
+
+        // Progress bar on the right side
+        let prog_x = gauge_x + gauge_w + 16.0;
+        let prog_w = 14.0;
+        cr.set_source_rgba(0.15, 0.15, 0.25, 1.0);
+        cr.rectangle(prog_x, gauge_top, prog_w, gauge_h);
+        let _ = cr.fill();
+        let prog_fill_h = live.progress as f64 * gauge_h;
+        cr.set_source_rgba(0.325, 0.847, 0.984, 0.8);
+        cr.rectangle(prog_x, gauge_top + gauge_h - prog_fill_h, prog_w, prog_fill_h);
+        let _ = cr.fill();
+        cr.set_source_rgba(0.4, 0.4, 0.5, 0.8);
+        cr.set_line_width(1.0);
+        cr.rectangle(prog_x, gauge_top, prog_w, gauge_h);
+        let _ = cr.stroke();
+
+        // Progress label
+        cr.select_font_face(font, cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+        cr.set_source_rgba(0.8, 0.8, 0.85, 1.0);
+        cr.set_font_size(11.0);
+        cr.move_to(prog_x - 2.0, gauge_top - 6.0);
+        let _ = cr.show_text("Prog");
+        cr.move_to(prog_x, gauge_top + gauge_h + 16.0);
+        let _ = cr.show_text(&format!("{:.0}%", live.progress * 100.0));
+
+        // Scale labels on gauge
+        cr.set_font_size(9.0);
+        cr.set_source_rgba(0.6, 0.6, 0.65, 1.0);
+        cr.move_to(gauge_x - 22.0, gauge_top + 4.0);
+        let _ = cr.show_text("1.0");
+        cr.move_to(gauge_x - 22.0, gauge_top + gauge_h + 4.0);
+        let _ = cr.show_text("0.0");
+        cr.move_to(gauge_x - 22.0, gauge_top + gauge_h / 2.0 + 4.0);
+        let _ = cr.show_text("0.5");
+
+        // --- Left side readouts: SkillCheckInput features + brain P(press) ---
+        let readout_x = 16.0;
+        let readout_size = 12.0;
+        let readout_line = 18.0;
+        let mut ry = gauge_top;
+
+        cr.select_font_face(font, cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+        cr.set_font_size(readout_size);
+        cr.set_source_rgba(0.7, 0.7, 0.8, 1.0);
+        cr.move_to(readout_x, ry);
+        let _ = cr.show_text("Inputs");
+        ry += readout_line + 2.0;
+
+        cr.select_font_face(font, cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+        cr.set_font_size(readout_size);
+
+        let readouts: [(&str, f32); 10] = [
+            ("bar_pos", live.bar_position),
+            ("bar_top", live.bar_top),
+            ("bar_bot", live.bar_bottom),
+            ("bar_vel", live.bar_velocity),
+            ("bar_acc", live.bar_acceleration),
+            ("fish_pos", live.fish_position),
+            ("fish_vel", live.fish_velocity),
+            ("fish_acc", live.fish_acceleration),
+            ("progress", live.progress),
+            ("P(press)", live.brain_prob),
+        ];
+
+        for (i, (name, val)) in readouts.iter().enumerate() {
+            // Highlight P(press) differently
+            if i == 9 {
+                cr.set_source_rgba(0.325, 0.847, 0.984, 1.0);
+            } else {
+                cr.set_source_rgba(0.55, 0.55, 0.65, 1.0);
+            }
+            cr.move_to(readout_x, ry);
+            let _ = cr.show_text(name);
+            if i == 9 {
+                cr.set_source_rgba(0.325, 0.847, 0.984, 1.0);
+            } else {
+                cr.set_source_rgba(0.9, 0.9, 0.9, 1.0);
+            }
+            cr.move_to(readout_x + 80.0, ry);
+            let _ = cr.show_text(&format!("{:+.3}", val));
+            ry += readout_line;
+        }
+
+        // --- Status line at top of diagram ---
+        cr.select_font_face(font, cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+        cr.set_font_size(13.0);
+        let phase_str = if live.controller_phase.is_empty() { "idle" } else { &live.controller_phase };
+        let action_str = if live.action_pressing { "PRESSING" } else { "released" };
+        let status = format!("{}  |  {}  |  P={:.2}", phase_str, action_str, live.brain_prob);
+        let status_w = cr.text_extents(&status).map(|e| e.width()).unwrap_or(0.0);
+        if live.action_pressing {
+            cr.set_source_rgba(0.325, 0.847, 0.984, 1.0);
+        } else {
+            cr.set_source_rgba(0.7, 0.7, 0.75, 1.0);
+        }
+        cr.move_to((width - status_w) / 2.0, diag_y + 18.0);
+        let _ = cr.show_text(&status);
+
+        // --- Click-to-fish hint at bottom ---
+        cr.select_font_face(font, cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+        cr.set_font_size(10.0);
+        cr.set_source_rgba(0.35, 0.35, 0.45, 1.0);
+        let hint = if state.agent_pressing {
+            "FISHING (release to stop)"
+        } else {
+            "Click and hold anywhere to fish (human override)"
+        };
+        let hint_w = cr.text_extents(hint).map(|e| e.width()).unwrap_or(0.0);
+        cr.move_to((width - hint_w) / 2.0, diag_y + diag_h - 8.0);
+        let _ = cr.show_text(hint);
     }
 }
