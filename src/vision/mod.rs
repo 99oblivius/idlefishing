@@ -334,7 +334,6 @@ impl VisionPipeline {
             let mut elements = shapes::detect_internal_elements_from_profiles(
                 skill_sample.profile, progress_sample.profile,
             );
-            elements.debug_skill_grid = skill_sample.raw_grid.clone();
             progress = Some(elements.progress_fill);
 
             // Bar/fish detection: CNN only (no classical fallback).
@@ -374,6 +373,7 @@ impl VisionPipeline {
                     }
                 }
             }
+            elements.debug_skill_grid = skill_sample.raw_grid;
             debug_elements = Some(elements);
         }
 
@@ -405,7 +405,20 @@ impl VisionPipeline {
                 (smoothed_bar, smoothed_bar)
             };
 
-            let el = &debug_elements;
+            let (
+                d_skill_strip, d_progress_strip,
+                d_bar_top_row, d_bar_bottom_row, d_dot_row,
+                d_gauge_top, d_gauge_bottom, d_fill_row,
+                d_green_mask, d_skill_grid,
+            ) = match debug_elements.take() {
+                Some(e) => (
+                    e.debug_skill_strip, e.debug_progress_strip,
+                    e.skill_bar_top_row, e.skill_bar_bottom_row, e.skill_dot_row,
+                    e.progress_gauge_top_row, e.progress_gauge_bottom_row, e.progress_fill_row,
+                    e.debug_progress_green_mask, e.debug_skill_grid,
+                ),
+                None => (Vec::new(), Vec::new(), 0, 0, 0, 0, 0, 0, Vec::new(), Vec::new()),
+            };
             skill_check = Some(SkillCheckState {
                 bar_top: bt.clamp(0.0, 1.0),
                 bar_position: smoothed_bar,
@@ -420,16 +433,16 @@ impl VisionPipeline {
                 raw_bar_top: bar_top_val.unwrap_or(0.0),
                 raw_bar_bottom: bar_bottom_val.unwrap_or(0.0),
                 raw_dot_position: dot_position.unwrap_or(0.0),
-                debug_skill_strip: el.as_ref().map_or_else(Vec::new, |e| e.debug_skill_strip.clone()),
-                debug_progress_strip: el.as_ref().map_or_else(Vec::new, |e| e.debug_progress_strip.clone()),
-                debug_skill_bar_top_row: el.as_ref().map_or(0, |e| e.skill_bar_top_row),
-                debug_skill_bar_bottom_row: el.as_ref().map_or(0, |e| e.skill_bar_bottom_row),
-                debug_skill_dot_row: el.as_ref().map_or(0, |e| e.skill_dot_row),
-                debug_progress_gauge_top: el.as_ref().map_or(0, |e| e.progress_gauge_top_row),
-                debug_progress_gauge_bottom: el.as_ref().map_or(0, |e| e.progress_gauge_bottom_row),
-                debug_progress_fill_row: el.as_ref().map_or(0, |e| e.progress_fill_row),
-                debug_progress_green_mask: el.as_ref().map_or_else(Vec::new, |e| e.debug_progress_green_mask.clone()),
-                debug_skill_grid: el.as_ref().map_or_else(Vec::new, |e| e.debug_skill_grid.clone()),
+                debug_skill_strip: d_skill_strip,
+                debug_progress_strip: d_progress_strip,
+                debug_skill_bar_top_row: d_bar_top_row,
+                debug_skill_bar_bottom_row: d_bar_bottom_row,
+                debug_skill_dot_row: d_dot_row,
+                debug_progress_gauge_top: d_gauge_top,
+                debug_progress_gauge_bottom: d_gauge_bottom,
+                debug_progress_fill_row: d_fill_row,
+                debug_progress_green_mask: d_green_mask,
+                debug_skill_grid: d_skill_grid,
             });
         }
 

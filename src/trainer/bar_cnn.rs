@@ -723,16 +723,16 @@ pub fn train(
 
             let idx_t = match Tensor::from_vec(batch_idx, batch_len, &device) {
                 Ok(t) => t,
-                Err(_) => continue,
+                Err(e) => { tracing::warn!("Batch index tensor failed: {:#}", e); continue; }
             };
 
             let batch_img = match train_img.index_select(&idx_t, 0) {
                 Ok(t) => t,
-                Err(_) => continue,
+                Err(e) => { tracing::warn!("Batch image select failed: {:#}", e); continue; }
             };
             let batch_lbl = match train_lbl.index_select(&idx_t, 0) {
                 Ok(t) => t,
-                Err(_) => continue,
+                Err(e) => { tracing::warn!("Batch label select failed: {:#}", e); continue; }
             };
 
             // Forward (train=true for dropout)
@@ -749,11 +749,11 @@ pub fn train(
             // Weighted MSE loss: fish column scaled by FISH_LOSS_WEIGHT
             let diff = match pred.sub(&batch_lbl) {
                 Ok(d) => d,
-                Err(_) => continue,
+                Err(e) => { tracing::warn!("Loss diff failed: {:#}", e); continue; }
             };
             let sq = match diff.sqr() {
                 Ok(s) => s,
-                Err(_) => continue,
+                Err(e) => { tracing::warn!("Loss sqr failed: {:#}", e); continue; }
             };
             let loss = match Tensor::from_vec(
                 vec![1.0f32, 1.0, FISH_LOSS_WEIGHT], 3, &device,
@@ -762,7 +762,7 @@ pub fn train(
                 .and_then(|ws| ws.mean_all())
             {
                 Ok(l) => l,
-                Err(_) => continue,
+                Err(e) => { tracing::warn!("Weighted MSE loss failed: {:#}", e); continue; }
             };
 
             if let Ok(lv) = loss.to_scalar::<f32>() {

@@ -21,7 +21,7 @@ use crate::config::CaptureConfig;
 pub struct PipewireCapture {
     frame_rx: watch::Receiver<Option<Arc<RgbImage>>>,
     shutdown: Arc<AtomicBool>,
-    _thread: JoinHandle<()>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl PipewireCapture {
@@ -59,7 +59,7 @@ impl PipewireCapture {
         Ok(Self {
             frame_rx,
             shutdown,
-            _thread: thread,
+            thread: Some(thread),
         })
     }
 }
@@ -97,10 +97,12 @@ impl FrameSource for PipewireCapture {
 
 impl Drop for PipewireCapture {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Relaxed);
-        // Give the PipeWire thread a moment to notice the flag and exit.
-        // The thread checks `shutdown` in its main loop, so this is brief.
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(handle) = self.thread.take() {
+            if let Err(e) = handle.join() {
+                tracing::warn!("PipeWire thread panicked on join: {:?}", e);
+            }
+        }
     }
 }
 

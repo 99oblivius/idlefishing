@@ -6257,10 +6257,17 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                                 }
                             });
 
-                            if let Err(e) = crate::runtime::run_async(
-                                config, otx, shutdown_watch_rx, bite_atomic, bar_atomic,
-                                profiler_flag, profiler_tx, Some(ho_rx), pipeline_ready,
+                            let handles = crate::runtime::RuntimeHandles {
+                                bite_confidence: bite_atomic,
+                                bar_confidence: bar_atomic,
+                                profiler_capture_flag: profiler_flag,
+                                profiler_capture_tx: profiler_tx,
+                                human_override_rx: Some(ho_rx),
+                                pipeline_ready,
                                 agent_live,
+                            };
+                            if let Err(e) = crate::runtime::run_async(
+                                config, otx, shutdown_watch_rx, handles,
                             ).await {
                                 tracing::error!("Pipeline error: {}", e);
                             }

@@ -34,19 +34,33 @@ pub struct ProfilerCaptureFrame {
     pub detected_fish: Option<f32>,
 }
 
+/// Shared handles passed from the annotator UI to the runtime pipeline.
+pub struct RuntimeHandles {
+    pub bite_confidence: Arc<AtomicU32>,
+    pub bar_confidence: Arc<AtomicU32>,
+    pub profiler_capture_flag: Arc<std::sync::atomic::AtomicBool>,
+    pub profiler_capture_tx: Arc<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<ProfilerCaptureFrame>>>>,
+    pub human_override_rx: Option<std::sync::mpsc::Receiver<bool>>,
+    pub pipeline_ready: Arc<std::sync::atomic::AtomicBool>,
+    pub agent_live: Arc<std::sync::Mutex<brain::AgentLiveData>>,
+}
+
 /// Main async entry point. Runs on the Tokio runtime thread.
 pub async fn run_async(
     config: Config,
     overlay_tx: async_channel::Sender<OverlayState>,
     mut shutdown_rx: watch::Receiver<bool>,
-    bite_confidence: Arc<AtomicU32>,
-    bar_confidence: Arc<AtomicU32>,
-    profiler_capture_flag: Arc<std::sync::atomic::AtomicBool>,
-    profiler_capture_tx: Arc<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<ProfilerCaptureFrame>>>>,
-    human_override_rx: Option<std::sync::mpsc::Receiver<bool>>,
-    pipeline_ready: Arc<std::sync::atomic::AtomicBool>,
-    agent_live: Arc<std::sync::Mutex<brain::AgentLiveData>>,
+    handles: RuntimeHandles,
 ) -> Result<()> {
+    let RuntimeHandles {
+        bite_confidence,
+        bar_confidence,
+        profiler_capture_flag,
+        profiler_capture_tx,
+        human_override_rx,
+        pipeline_ready,
+        agent_live,
+    } = handles;
     // Start capture (async -- portal negotiation for PipeWire)
     let mut source = crate::capture::create_capture(&config.capture).await?;
 
