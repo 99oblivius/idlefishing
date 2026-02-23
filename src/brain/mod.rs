@@ -2,6 +2,7 @@
 
 pub mod neural;
 pub mod override_detector;
+pub mod simulation;
 
 /// Action the brain can take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,8 +19,10 @@ pub struct SkillCheckInput {
     pub bar_position: f32,
     pub bar_bottom: f32,
     pub bar_velocity: f32,
+    pub bar_acceleration: f32,
     pub dot_position: f32,
     pub dot_velocity: f32,
+    pub dot_acceleration: f32,
     pub progress: f32,
 }
 
@@ -46,6 +49,31 @@ pub struct BrainDebugInfo {
     pub activations: Vec<LayerActivations>,
 }
 
+/// Live data snapshot shared between runtime and annotator UI.
+/// Written by the game loop each frame, read by a glib timer in the annotator.
+#[derive(Clone, Debug, Default)]
+pub struct AgentLiveData {
+    pub bar_position: f32,
+    pub bar_top: f32,
+    pub bar_bottom: f32,
+    pub bar_velocity: f32,
+    pub bar_acceleration: f32,
+    pub fish_position: f32,
+    pub fish_velocity: f32,
+    pub fish_acceleration: f32,
+    pub progress: f32,
+    pub action_pressing: bool,
+    pub brain_prob: f32,
+    pub controller_phase: String,
+    pub fps: f32,
+    pub inference_ms: f32,
+    // Raw (unfiltered) positions for ghost overlay
+    pub raw_bar_position: f32,
+    pub raw_bar_top: f32,
+    pub raw_bar_bottom: f32,
+    pub raw_dot_position: f32,
+}
+
 /// Trait for skill check controllers.
 pub trait Brain: Send {
     fn decide(&mut self, state: &SkillCheckInput) -> Action;
@@ -60,26 +88,23 @@ pub trait Brain: Send {
 
     /// Debug info for overlay visualization. Returns None by default.
     fn debug_info(&self) -> Option<BrainDebugInfo> { None }
+
+    /// Notify the brain of human input state. Activates shadow mode on first
+    /// press and records human actions for DAgger training.
+    fn notify_human_input(&mut self, _pressed: bool) {}
 }
 
 /// Create the active brain from configuration.
 /// Returns `None` if brain is disabled (active != "neural").
 pub fn create_brain(
     config: &crate::config::Config,
-    human_override_rx: Option<std::sync::mpsc::Receiver<bool>>,
 ) -> Option<Box<dyn Brain>> {
     if config.brain.active == "neural" {
-        let mut brain = neural::NeuralBrain::new(
+        let brain = neural::NeuralBrain::new(
             &config.brain,
             &config.neural,
             &config.training,
         );
-        // Prefer GTK click override; fall back to evdev mouse
-        if let Some(rx) = human_override_rx {
-            brain.set_human_override_rx(rx);
-        } else if let Some((_det, rx)) = override_detector::OverrideDetector::spawn() {
-            brain.set_human_override_rx(rx);
-        }
         Some(Box::new(brain))
     } else {
         None

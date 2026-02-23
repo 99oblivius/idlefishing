@@ -1,11 +1,11 @@
 //! Neural brain: shared-trunk actor-critic with PPO training + DAgger human integration.
 //!
-//! Inputs:  gap (fish−bar), dot_position, bar_position, bar_velocity, dot_velocity
+//! Inputs (9): gap, signed_edge_dist, bar_position, bar_velocity, dot_position,
+//!             dot_velocity, dot_acceleration, bar_size, progress
 //! Actor:   P(press) via sigmoid — stochastic Bernoulli sampling for exploration.
 //! Critic:  V(s) — state value estimate for advantage computation.
 //! Training: PPO with clipped surrogate objective, GAE advantages, optional DAgger BC loss.
 
-use std::sync::mpsc;
 use std::time::Instant;
 
 use candle_core::{DType, Device, Tensor};
@@ -16,7 +16,7 @@ use crate::brain::{Action, Brain, BrainDebugInfo, LayerActivations, SkillCheckIn
 use crate::config::{NeuralConfig, TrainingConfig};
 
 /// Number of derived input features.
-const INPUT_DIM: usize = 5;
+const INPUT_DIM: usize = 10;
 
 // ---------------------------------------------------------------------------
 // ActorCritic: shared trunk with separate actor + critic heads
@@ -165,7 +165,6 @@ pub struct NeuralBrain {
     net: ActorCritic,
     trajectory: TrajectoryBuffer,
     learning_rate: f64,
-    human_override_rx: Option<mpsc::Receiver<bool>>,
     human_pressing: bool,
     shadow_active: bool,
     model_path: String,
@@ -179,6 +178,9 @@ pub struct NeuralBrain {
     last_activations: Vec<Vec<f32>>,
     in_skill_check: bool,
     prev_progress: f32,
+    prev_action_bool: Option<bool>,
+    frames_since_switch: u32,
+    min_hold_frames: u32,
     // PPO hyperparameters
     gamma: f32,
     gae_lambda: f32,
@@ -187,7 +189,10 @@ pub struct NeuralBrain {
     value_loss_coeff: f32,
     entropy_coeff: f32,
     progress_reward_weight: f32,
+    action_switch_penalty: f32,
+    wrong_direction_penalty: f32,
     human_override_weight: f32,
+    freeze_weights: bool,
 }
 
 impl NeuralBrain {
@@ -203,14 +208,19 @@ impl NeuralBrain {
 
         let mut varmap = VarMap::new();
         let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
-        let net = ActorCritic::new(neural_config.hidden1, neural_config.hidden2, vb)
+        let mut net = ActorCritic::new(neural_config.hidden1, neural_config.hidden2, vb)
             .expect("Failed to create ActorCritic");
 
         // Try to load existing weights
         let model_path = brain_config.model_path.clone();
         if std::path::Path::new(&model_path).exists() {
             match varmap.load(&model_path) {
-                Ok(()) => tracing::info!("Loaded weights: {}", model_path),
+                Ok(()) => {
+                    // Rebuild Linear layers from the loaded VarMap so the network
+                    // actually uses the loaded weights (not the initial random ones).
+                    net.sync_from_varmap(&varmap, &device);
+                    tracing::info!("Loaded weights: {}", model_path);
+                }
                 Err(e) => tracing::warn!("Weights load failed (arch change?): {:#}", e),
             }
         } else {
@@ -223,7 +233,6 @@ impl NeuralBrain {
             net,
             trajectory: TrajectoryBuffer::new(),
             learning_rate: training_config.learning_rate as f64,
-            human_override_rx: None,
             human_pressing: false,
             shadow_active: false,
             model_path,
@@ -237,6 +246,9 @@ impl NeuralBrain {
             last_activations: Vec::new(),
             in_skill_check: false,
             prev_progress: 0.0,
+            prev_action_bool: None,
+            frames_since_switch: 0,
+            min_hold_frames: neural_config.min_hold_frames,
             gamma: neural_config.gamma,
             gae_lambda: neural_config.gae_lambda,
             clip_epsilon: neural_config.clip_epsilon,
@@ -244,32 +256,77 @@ impl NeuralBrain {
             value_loss_coeff: neural_config.value_loss_coeff,
             entropy_coeff: neural_config.entropy_coeff,
             progress_reward_weight: neural_config.progress_reward_weight,
+            action_switch_penalty: neural_config.action_switch_penalty,
+            wrong_direction_penalty: neural_config.wrong_direction_penalty,
             human_override_weight: training_config.human_override_weight,
+            freeze_weights: neural_config.freeze_weights,
         }
     }
 
-    /// Attach a human override receiver (BTN_LEFT presses from evdev).
-    pub fn set_human_override_rx(&mut self, rx: mpsc::Receiver<bool>) {
-        self.human_override_rx = Some(rx);
-    }
-
-    /// Build the 5-element feature vector from the skill check state.
+    /// Build the 10-element feature vector from the skill check state.
+    ///
+    /// Features:
+    ///  0. gap              — fish position minus bar center (error signal)
+    ///  1. signed_edge_dist — signed distance from fish to nearest bar edge
+    ///                        (positive = inside, negative = outside)
+    ///  2. bar_position     — absolute bar center (boundary awareness)
+    ///  3. bar_velocity     — bar momentum (thrust/gravity inertia)
+    ///  4. bar_acceleration — bar acceleration (thrust response feedback)
+    ///  5. dot_position     — absolute fish position (bounded-range prediction)
+    ///  6. dot_velocity     — fish movement direction/speed
+    ///  7. dot_acceleration — fish acceleration (direction change prediction)
+    ///  8. bar_size         — catch zone width (precision requirement)
+    ///  9. progress         — game progress (strategy adaptation)
     fn build_features(state: &SkillCheckInput) -> Vec<f32> {
         let gap = state.dot_position - state.bar_position;
+        let bar_size = (state.bar_top - state.bar_bottom).max(1e-6);
+
+        // Signed distance from fish to nearest bar edge:
+        // positive when fish is inside the bar, negative when outside.
+        let signed_edge_dist = if state.dot_position >= state.bar_bottom
+            && state.dot_position <= state.bar_top
+        {
+            // Inside: distance to nearest edge (positive)
+            let to_top = state.bar_top - state.dot_position;
+            let to_bottom = state.dot_position - state.bar_bottom;
+            to_top.min(to_bottom)
+        } else {
+            // Outside: distance to nearest edge (negative)
+            let to_top = (state.dot_position - state.bar_top).abs();
+            let to_bottom = (state.dot_position - state.bar_bottom).abs();
+            -to_top.min(to_bottom)
+        };
+
+        // Normalize derivative features with tanh squashing so they sit in
+        // roughly [-1, 1], matching the scale of position features.  The
+        // divisors (5.0 for velocity, 10.0 for acceleration) are chosen so
+        // typical in-game values map to the linear region of tanh while
+        // spikes are compressed rather than dominating the network.
+        let bar_vel = (state.bar_velocity / 5.0).tanh();
+        let bar_acc = (state.bar_acceleration / 10.0).tanh();
+        let dot_vel = (state.dot_velocity / 5.0).tanh();
+        let dot_acc = (state.dot_acceleration / 10.0).tanh();
+
         vec![
             gap,
-            state.dot_position,
+            signed_edge_dist,
             state.bar_position,
-            state.bar_velocity,
-            state.dot_velocity,
+            bar_vel,
+            bar_acc,
+            state.dot_position,
+            dot_vel,
+            dot_acc,
+            bar_size,
+            state.progress,
         ]
     }
 
     /// Compute reward for the current state.
-    fn compute_reward(&self, state: &SkillCheckInput) -> f32 {
-        let position_reward = if state.dot_position >= state.bar_bottom
-            && state.dot_position <= state.bar_top
-        {
+    fn compute_reward(&self, state: &SkillCheckInput, action_bool: bool) -> f32 {
+        let fish_inside = state.dot_position >= state.bar_bottom
+            && state.dot_position <= state.bar_top;
+
+        let position_reward = if fish_inside {
             1.0
         } else {
             let dist_to_bottom = (state.dot_position - state.bar_bottom).abs();
@@ -277,8 +334,29 @@ impl NeuralBrain {
             -dist_to_bottom.min(dist_to_top)
         };
 
+        // Penalty for switching actions (press↔release) — discourages rapid toggling.
+        let switch_penalty = if let Some(prev) = self.prev_action_bool {
+            if action_bool != prev { -self.action_switch_penalty } else { 0.0 }
+        } else {
+            0.0
+        };
+
+        // Penalty for wrong bar acceleration when fish is outside bar:
+        // fish above bar + bar accelerating down = bad
+        // fish below bar + bar accelerating up = bad
+        let direction_penalty = if !fish_inside {
+            let gap = state.dot_position - state.bar_position;
+            // gap > 0: fish is above bar, bar should accelerate up (positive)
+            // gap < 0: fish is below bar, bar should accelerate down (negative)
+            let wrong = (gap > 0.0 && state.bar_acceleration < 0.0)
+                || (gap < 0.0 && state.bar_acceleration > 0.0);
+            if wrong { -self.wrong_direction_penalty } else { 0.0 }
+        } else {
+            0.0
+        };
+
         let progress_reward = (state.progress - self.prev_progress) * self.progress_reward_weight;
-        position_reward + progress_reward
+        position_reward + switch_penalty + direction_penalty + progress_reward
     }
 
     /// PPO update over collected trajectory.
@@ -422,6 +500,14 @@ impl NeuralBrain {
         Ok(())
     }
 
+    pub fn force_save(&self) {
+        self.save_weights();
+    }
+
+    pub fn varmap(&self) -> &VarMap {
+        &self.varmap
+    }
+
     fn save_weights(&self) {
         if let Some(parent) = std::path::Path::new(&self.model_path).parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -442,19 +528,6 @@ impl Brain for NeuralBrain {
 
         let features = Self::build_features(state);
 
-        // Check for human override — latches ON for the rest of the round
-        // once the human clicks. Brain stops sending actions so it doesn't
-        // interfere with manual inputs. Resets in end_round().
-        if let Some(ref rx) = self.human_override_rx {
-            while let Ok(pressed) = rx.try_recv() {
-                self.human_pressing = pressed;
-                if pressed && !self.shadow_active {
-                    self.shadow_active = true;
-                    tracing::info!("Shadow mode activated (latched for round)");
-                }
-            }
-        }
-
         // Forward pass with activations
         let tensor = match Tensor::from_slice(&features, &[1, INPUT_DIM], &self.device) {
             Ok(t) => t,
@@ -471,18 +544,44 @@ impl Brain for NeuralBrain {
         self.last_activations = vec![features.clone()];
         self.last_activations.extend(acts);
 
-        // Compute reward for PREVIOUS transition
-        let reward = self.compute_reward(state);
+        // Stochastic action selection from Bernoulli(prob), with minimum hold enforcement.
+        // If the hold counter hasn't expired, force the previous action to prevent rapid toggling.
+        let sampled_bool = rand::thread_rng().gen::<f32>() < prob;
+        let action_bool = if self.frames_since_switch < self.min_hold_frames {
+            // Still in hold period — repeat previous action
+            if let Some(prev) = self.prev_action_bool {
+                self.frames_since_switch += 1;
+                prev
+            } else {
+                // First frame — use sampled action
+                self.frames_since_switch = 1;
+                sampled_bool
+            }
+        } else if let Some(prev) = self.prev_action_bool {
+            if sampled_bool != prev {
+                // Action switch — reset hold counter
+                self.frames_since_switch = 1;
+                sampled_bool
+            } else {
+                self.frames_since_switch += 1;
+                sampled_bool
+            }
+        } else {
+            self.frames_since_switch = 1;
+            sampled_bool
+        };
+        let action = if action_bool { Action::Press } else { Action::Release };
+
+        // Compute reward for PREVIOUS transition using the NEW action
+        // (switch penalty compares prev_action vs current action)
+        let reward = self.compute_reward(state, action_bool);
         self.last_reward = reward;
         if let Some(prev) = self.trajectory.transitions.last_mut() {
             prev.reward = reward;
         }
 
-        // Stochastic action selection from Bernoulli(prob)
-        let action_bool = rand::thread_rng().gen::<f32>() < prob;
-        let action = if action_bool { Action::Press } else { Action::Release };
-
-        // Compute log probability
+        // Compute log probability (use the sampled probability, not the held action,
+        // so PPO gradients reflect what the policy actually wanted to do)
         let p_clamped = prob.clamp(1e-7, 1.0 - 1e-7);
         let log_prob = if action_bool {
             p_clamped.ln()
@@ -510,6 +609,7 @@ impl Brain for NeuralBrain {
             human_action,
         });
 
+        self.prev_action_bool = Some(action_bool);
         self.prev_progress = state.progress;
         action
     }
@@ -540,11 +640,19 @@ impl Brain for NeuralBrain {
         })
     }
 
+    fn notify_human_input(&mut self, pressed: bool) {
+        self.human_pressing = pressed;
+        if pressed && !self.shadow_active {
+            self.shadow_active = true;
+            tracing::info!("Shadow mode activated (latched for round)");
+        }
+    }
+
     fn end_round(&mut self) {
         // Fill final transition reward with 0 (terminal)
         // Terminal transition reward already filled by decide().
 
-        if self.trajectory.len() >= 2 {
+        if !self.freeze_weights && self.trajectory.len() >= 2 {
             // Compute GAE with last_value = 0 (terminal state)
             self.trajectory.compute_gae(self.gamma, self.gae_lambda, 0.0);
 
@@ -562,8 +670,8 @@ impl Brain for NeuralBrain {
         // Clear trajectory for next episode
         self.trajectory.clear();
 
-        // Save weights if interval elapsed
-        if self.last_save.elapsed().as_secs() >= self.save_interval_secs as u64 {
+        // Save weights if interval elapsed (only if training is active)
+        if !self.freeze_weights && self.last_save.elapsed().as_secs() >= self.save_interval_secs as u64 {
             self.save_weights();
             self.last_save = Instant::now();
         }
@@ -575,5 +683,7 @@ impl Brain for NeuralBrain {
         self.shadow_active = false;
         self.human_pressing = false;
         self.prev_progress = 0.0;
+        self.prev_action_bool = None;
+        self.frames_since_switch = 0;
     }
 }

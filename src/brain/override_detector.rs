@@ -1,7 +1,8 @@
 //! Human override detection via evdev BTN_LEFT.
 //!
 //! Spawns a background thread that monitors the mouse for left-click events.
-//! Used by the neural brain to detect when a human is overriding the automation.
+//! Available as a fallback when the GTK click-to-fish channel is not present.
+#![allow(dead_code)]
 
 use std::path::PathBuf;
 use std::sync::mpsc;
