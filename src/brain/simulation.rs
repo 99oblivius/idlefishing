@@ -352,7 +352,7 @@ impl SimEnvironment {
         let half_bar = self.cfg.bar_size / 2.0;
         let bar_top = (self.bar_position + half_bar).min(1.0);
         let bar_bottom = (self.bar_position - half_bar).max(0.0);
-        let fish_inside = self.fish_position >= bar_bottom && self.fish_position <= bar_top;
+        let fish_inside = super::fish_inside_bar(self.fish_position, bar_bottom, bar_top);
 
         // --- Progress (dt-scaled) ---
         let prev_progress = self.progress;
@@ -514,7 +514,7 @@ pub fn run_pretraining(
             let half = sim_cfg.bar_size / 2.0;
             let bar_top = (sim.bar_position + half).min(1.0);
             let bar_bottom = (sim.bar_position - half).max(0.0);
-            if sim.fish_position >= bar_bottom && sim.fish_position <= bar_top {
+            if super::fish_inside_bar(sim.fish_position, bar_bottom, bar_top) {
                 frames_inside += 1;
             }
 
@@ -603,40 +603,6 @@ pub fn run_pretraining(
 /// fc1_weight[32×10] + fc1_bias[32] + fc2_weight[16×32] + fc2_bias[16] + actor_weight[1×16] + actor_bias[1]
 const GA_GENOME_SIZE: usize = 320 + 32 + 512 + 16 + 16 + 1; // = 897
 
-/// Build the 10-element feature vector from SkillCheckInput (mirrors NeuralBrain::build_features).
-fn ga_build_features(state: &SkillCheckInput) -> [f32; 10] {
-    let gap = state.dot_position - state.bar_position;
-    let bar_size = (state.bar_top - state.bar_bottom).max(1e-6);
-    let signed_edge_dist = if state.dot_position >= state.bar_bottom
-        && state.dot_position <= state.bar_top
-    {
-        let to_top = state.bar_top - state.dot_position;
-        let to_bottom = state.dot_position - state.bar_bottom;
-        to_top.min(to_bottom)
-    } else {
-        let to_top = (state.dot_position - state.bar_top).abs();
-        let to_bottom = (state.dot_position - state.bar_bottom).abs();
-        -to_top.min(to_bottom)
-    };
-    // Normalize derivatives with tanh squashing (must match NeuralBrain::build_features)
-    let bar_vel = (state.bar_velocity / 5.0).tanh();
-    let bar_acc = (state.bar_acceleration / 10.0).tanh();
-    let dot_vel = (state.dot_velocity / 5.0).tanh();
-    let dot_acc = (state.dot_acceleration / 10.0).tanh();
-
-    [
-        gap,
-        signed_edge_dist,
-        state.bar_position,
-        bar_vel,
-        bar_acc,
-        state.dot_position,
-        dot_vel,
-        dot_acc,
-        bar_size,
-        state.progress,
-    ]
-}
 
 /// Manual forward pass through the actor network using flat genome weights.
 /// Returns P(press) in [0, 1].
@@ -696,7 +662,7 @@ fn evaluate_genome(
 
         for _ in 0..max_steps {
             let input = sim.to_skill_check_input();
-            let features = ga_build_features(&input);
+            let features = super::build_features(&input);
             let prob = ga_forward(genome, &features);
             // Deterministic action: threshold at 0.5 (no stochastic sampling)
             let pressing = prob >= 0.5;
@@ -708,7 +674,7 @@ fn evaluate_genome(
             let half = sim_cfg.bar_size / 2.0;
             let bar_top = (sim.bar_position + half).min(1.0);
             let bar_bottom = (sim.bar_position - half).max(0.0);
-            if sim.fish_position >= bar_bottom && sim.fish_position <= bar_top {
+            if super::fish_inside_bar(sim.fish_position, bar_bottom, bar_top) {
                 frames_inside += 1;
             }
 

@@ -35,6 +35,46 @@ fn sample_rgb_bilinear(frame: &RgbImage, sx: f32, sy: f32) -> [u8; 3] {
     rgb
 }
 
+/// Iterate rows of a quad, sampling RGB pixels via bilinear interpolation.
+/// Calls `row_fn(row_index, &pixels)` for each row.
+fn sample_quad_rows<F>(
+    frame: &RgbImage,
+    corners: &[Point2<f32>; 4],
+    num_rows: u32,
+    num_cols: u32,
+    mut row_fn: F,
+) where
+    F: FnMut(u32, &[[u8; 3]]),
+{
+    let tl = corners[0];
+    let tr = corners[1];
+    let br = corners[2];
+    let bl = corners[3];
+
+    let denom = if num_rows > 1 { (num_rows - 1) as f32 } else { 1.0 };
+
+    for row in 0..num_rows {
+        let t = row as f32 / denom;
+
+        // Lerp along left edge (TL → BL) and right edge (TR → BR)
+        let left_x = tl.x + t * (bl.x - tl.x);
+        let left_y = tl.y + t * (bl.y - tl.y);
+        let right_x = tr.x + t * (br.x - tr.x);
+        let right_y = tr.y + t * (br.y - tr.y);
+
+        let pixels: Vec<[u8; 3]> = (0..num_cols)
+            .map(|col| {
+                let u = (col as f32 + 0.5) / num_cols as f32;
+                let px = left_x + u * (right_x - left_x);
+                let py = left_y + u * (right_y - left_y);
+                sample_rgb_bilinear(frame, px, py)
+            })
+            .collect();
+
+        row_fn(row, &pixels);
+    }
+}
+
 /// Result of sampling a bar quadrilateral: averaged 1D profile for analysis,
 /// plus the raw 2D RGB grid for debug visualization.
 pub struct BarProfileSample {
@@ -63,48 +103,26 @@ pub fn sample_bar_profile(
 ) -> BarProfileSample {
     use super::shapes::rgb_to_hsv;
 
-    let tl = corners[0];
-    let tr = corners[1];
-    let br = corners[2];
-    let bl = corners[3];
-
-    let denom = if num_rows > 1 { (num_rows - 1) as f32 } else { 1.0 };
-
     let mut profile = Vec::with_capacity(num_rows as usize);
     let mut raw_grid = Vec::with_capacity(num_rows as usize);
 
-    for row in 0..num_rows {
-        let t = row as f32 / denom;
-
-        // Lerp along left edge (TL → BL) and right edge (TR → BR)
-        let left_x = tl.x + t * (bl.x - tl.x);
-        let left_y = tl.y + t * (bl.y - tl.y);
-        let right_x = tr.x + t * (br.x - tr.x);
-        let right_y = tr.y + t * (br.y - tr.y);
-
-        // Sample individual pixels across the row
-        let mut row_pixels = Vec::with_capacity(num_samples as usize);
+    sample_quad_rows(frame, corners, num_rows, num_samples, |_row, pixels| {
+        let n = pixels.len() as f32;
         let mut sr = 0.0f32;
         let mut sg = 0.0f32;
         let mut sb = 0.0f32;
-        for s in 0..num_samples {
-            let u = (s as f32 + 0.5) / num_samples as f32;
-            let px = left_x + u * (right_x - left_x);
-            let py = left_y + u * (right_y - left_y);
-            let rgb = sample_rgb_bilinear(frame, px, py);
+        for &rgb in pixels {
             sr += rgb[0] as f32;
             sg += rgb[1] as f32;
             sb += rgb[2] as f32;
-            row_pixels.push(rgb);
         }
-        let n = num_samples as f32;
         let r = (sr / n).round() as u8;
         let g = (sg / n).round() as u8;
         let b = (sb / n).round() as u8;
         let (h, s, v) = rgb_to_hsv(r, g, b);
         profile.push(super::shapes::HsvRow { h, s, v, r, g, b });
-        raw_grid.push(row_pixels);
-    }
+        raw_grid.push(pixels.to_vec());
+    });
 
     BarProfileSample { profile, raw_grid }
 }
@@ -120,32 +138,13 @@ pub fn sample_bar_profile_rgb(
     num_cols: u32,
     num_rows: u32,
 ) -> RgbImage {
-    let tl = corners[0];
-    let tr = corners[1];
-    let br = corners[2];
-    let bl = corners[3];
-
-    let denom = if num_rows > 1 { (num_rows - 1) as f32 } else { 1.0 };
-
     let mut img = RgbImage::new(num_cols, num_rows);
 
-    for row in 0..num_rows {
-        let t = row as f32 / denom;
-
-        // Lerp along left edge (TL → BL) and right edge (TR → BR)
-        let left_x = tl.x + t * (bl.x - tl.x);
-        let left_y = tl.y + t * (bl.y - tl.y);
-        let right_x = tr.x + t * (br.x - tr.x);
-        let right_y = tr.y + t * (br.y - tr.y);
-
-        for col in 0..num_cols {
-            let u = (col as f32 + 0.5) / num_cols as f32;
-            let px = left_x + u * (right_x - left_x);
-            let py = left_y + u * (right_y - left_y);
-            let rgb = sample_rgb_bilinear(frame, px, py);
-            img.put_pixel(col, row, Rgb(rgb));
+    sample_quad_rows(frame, corners, num_rows, num_cols, |row, pixels| {
+        for (col, &rgb) in pixels.iter().enumerate() {
+            img.put_pixel(col as u32, row, Rgb(rgb));
         }
-    }
+    });
 
     img
 }

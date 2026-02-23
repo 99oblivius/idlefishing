@@ -15,8 +15,7 @@ use rand::Rng;
 use crate::brain::{Action, Brain, BrainDebugInfo, LayerActivations, SkillCheckInput};
 use crate::config::{NeuralConfig, TrainingConfig};
 
-/// Number of derived input features.
-const INPUT_DIM: usize = 10;
+use super::INPUT_DIM;
 
 // ---------------------------------------------------------------------------
 // ActorCritic: shared trunk with separate actor + critic heads
@@ -263,68 +262,9 @@ impl NeuralBrain {
         }
     }
 
-    /// Build the 10-element feature vector from the skill check state.
-    ///
-    /// Features:
-    ///  0. gap              — fish position minus bar center (error signal)
-    ///  1. signed_edge_dist — signed distance from fish to nearest bar edge
-    ///                        (positive = inside, negative = outside)
-    ///  2. bar_position     — absolute bar center (boundary awareness)
-    ///  3. bar_velocity     — bar momentum (thrust/gravity inertia)
-    ///  4. bar_acceleration — bar acceleration (thrust response feedback)
-    ///  5. dot_position     — absolute fish position (bounded-range prediction)
-    ///  6. dot_velocity     — fish movement direction/speed
-    ///  7. dot_acceleration — fish acceleration (direction change prediction)
-    ///  8. bar_size         — catch zone width (precision requirement)
-    ///  9. progress         — game progress (strategy adaptation)
-    fn build_features(state: &SkillCheckInput) -> Vec<f32> {
-        let gap = state.dot_position - state.bar_position;
-        let bar_size = (state.bar_top - state.bar_bottom).max(1e-6);
-
-        // Signed distance from fish to nearest bar edge:
-        // positive when fish is inside the bar, negative when outside.
-        let signed_edge_dist = if state.dot_position >= state.bar_bottom
-            && state.dot_position <= state.bar_top
-        {
-            // Inside: distance to nearest edge (positive)
-            let to_top = state.bar_top - state.dot_position;
-            let to_bottom = state.dot_position - state.bar_bottom;
-            to_top.min(to_bottom)
-        } else {
-            // Outside: distance to nearest edge (negative)
-            let to_top = (state.dot_position - state.bar_top).abs();
-            let to_bottom = (state.dot_position - state.bar_bottom).abs();
-            -to_top.min(to_bottom)
-        };
-
-        // Normalize derivative features with tanh squashing so they sit in
-        // roughly [-1, 1], matching the scale of position features.  The
-        // divisors (5.0 for velocity, 10.0 for acceleration) are chosen so
-        // typical in-game values map to the linear region of tanh while
-        // spikes are compressed rather than dominating the network.
-        let bar_vel = (state.bar_velocity / 5.0).tanh();
-        let bar_acc = (state.bar_acceleration / 10.0).tanh();
-        let dot_vel = (state.dot_velocity / 5.0).tanh();
-        let dot_acc = (state.dot_acceleration / 10.0).tanh();
-
-        vec![
-            gap,
-            signed_edge_dist,
-            state.bar_position,
-            bar_vel,
-            bar_acc,
-            state.dot_position,
-            dot_vel,
-            dot_acc,
-            bar_size,
-            state.progress,
-        ]
-    }
-
     /// Compute reward for the current state.
     fn compute_reward(&self, state: &SkillCheckInput, action_bool: bool) -> f32 {
-        let fish_inside = state.dot_position >= state.bar_bottom
-            && state.dot_position <= state.bar_top;
+        let fish_inside = super::fish_inside_bar(state.dot_position, state.bar_bottom, state.bar_top);
 
         let position_reward = if fish_inside {
             1.0
@@ -526,7 +466,7 @@ impl Brain for NeuralBrain {
             self.prev_progress = state.progress;
         }
 
-        let features = Self::build_features(state);
+        let features = super::build_features(state).to_vec();
 
         // Forward pass with activations
         let tensor = match Tensor::from_slice(&features, &[1, INPUT_DIM], &self.device) {

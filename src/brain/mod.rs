@@ -74,6 +74,62 @@ pub struct AgentLiveData {
     pub raw_dot_position: f32,
 }
 
+/// Number of derived input features for the neural network.
+pub(crate) const INPUT_DIM: usize = 10;
+
+/// Build the 10-element feature vector from the skill check state.
+///
+/// Features:
+///  0. gap              — fish position minus bar center (error signal)
+///  1. signed_edge_dist — signed distance from fish to nearest bar edge
+///                        (positive = inside, negative = outside)
+///  2. bar_position     — absolute bar center (boundary awareness)
+///  3. bar_velocity     — bar momentum (thrust/gravity inertia)
+///  4. bar_acceleration — bar acceleration (thrust response feedback)
+///  5. dot_position     — absolute fish position (bounded-range prediction)
+///  6. dot_velocity     — fish movement direction/speed
+///  7. dot_acceleration — fish acceleration (direction change prediction)
+///  8. bar_size         — catch zone width (precision requirement)
+///  9. progress         — game progress (strategy adaptation)
+pub(crate) fn build_features(state: &SkillCheckInput) -> [f32; INPUT_DIM] {
+    let gap = state.dot_position - state.bar_position;
+    let bar_size = (state.bar_top - state.bar_bottom).max(1e-6);
+
+    let signed_edge_dist = if fish_inside_bar(state.dot_position, state.bar_bottom, state.bar_top) {
+        let to_top = state.bar_top - state.dot_position;
+        let to_bottom = state.dot_position - state.bar_bottom;
+        to_top.min(to_bottom)
+    } else {
+        let to_top = (state.dot_position - state.bar_top).abs();
+        let to_bottom = (state.dot_position - state.bar_bottom).abs();
+        -to_top.min(to_bottom)
+    };
+
+    let bar_vel = (state.bar_velocity / 5.0).tanh();
+    let bar_acc = (state.bar_acceleration / 10.0).tanh();
+    let dot_vel = (state.dot_velocity / 5.0).tanh();
+    let dot_acc = (state.dot_acceleration / 10.0).tanh();
+
+    [
+        gap,
+        signed_edge_dist,
+        state.bar_position,
+        bar_vel,
+        bar_acc,
+        state.dot_position,
+        dot_vel,
+        dot_acc,
+        bar_size,
+        state.progress,
+    ]
+}
+
+/// Check whether the fish dot is inside the player's bar.
+#[inline]
+pub(crate) fn fish_inside_bar(fish: f32, bar_bottom: f32, bar_top: f32) -> bool {
+    fish >= bar_bottom && fish <= bar_top
+}
+
 /// Trait for skill check controllers.
 pub trait Brain: Send {
     fn decide(&mut self, state: &SkillCheckInput) -> Action;
