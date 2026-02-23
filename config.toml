@@ -6,8 +6,10 @@ grim_output = ""
 [vision]
 roi_padding = 0.20000000298023224
 roi_loss_frames = 10
-velocity_smoothing = 0.30000001192092896
-acceleration_smoothing = 0.30000001192092896
+velocity_smoothing = 0.15000000596046448
+acceleration_smoothing = 0.10000000149011612
+smoothing = 100.0
+filter_cutoff_hz = 4.0
 model_path = "models/detector.onnx"
 detection_confidence = 0.25
 bite_confidence = 0.7471774220466614
@@ -16,7 +18,7 @@ model_input_size = 640
 bar_cnn_path = "models/bar_cnn.safetensors"
 
 [controller]
-waiting_for_bite_timeout = 3.0
+waiting_for_bite_timeout = 4.0
 bite_detected_timeout = 2.0
 vision_loss_frames = 10
 caught_wait = 0.5
@@ -28,24 +30,28 @@ window_title = "VRChat"
 
 [brain]
 active = "neural"
-model_path = "models/brains/agent.safetensors"
+model_path = "models/brains/v3.safetensors"
 
 [training]
 batch_size = 64
-learning_rate = 0.0003000000142492354
+learning_rate = 0.0005000000237487257
 human_override_weight = 3.0
 
 [neural]
-hidden1 = 16
-hidden2 = 8
+hidden1 = 32
+hidden2 = 16
 save_interval_secs = 60
-gamma = 0.9900000095367432
+gamma = 0.9200000166893005
 gae_lambda = 0.949999988079071
 clip_epsilon = 0.20000000298023224
 ppo_epochs = 4
 value_loss_coeff = 0.5
 entropy_coeff = 0.009999999776482582
 progress_reward_weight = 5.0
+action_switch_penalty = 0.054999999701976776
+wrong_direction_penalty = 0.07000000029802322
+min_hold_frames = 4
+freeze_weights = true
 
 [annotator]
 mode = "agent"
@@ -59,3 +65,52 @@ profiler_val_split = 0.12
 profiler_patience = 80
 profiler_active_scalar = "fish"
 profiler_show_onion = false
+
+[simulation]
+gravity = 0.11999999731779099
+thrust = 0.11999999731779099
+damping = 0.0
+max_velocity = 30.0
+bounce = 0.05000000074505806
+fish_min_trip_secs = 1.0
+fish_max_trip_secs = 2.0
+fish_min_pause_secs = 0.10000000149011612
+fish_max_pause_secs = 1.0
+fish_min_move = 0.15000000596046448
+fish_max_move = 0.6000000238418579
+bar_size = 0.4000000059604645
+progress_gain = 0.10000000149011612
+progress_drain = 0.20000000298023224
+catch_threshold = 1.0
+num_episodes = 500
+max_steps_per_episode = 2500
+target_reward = 0.9950000047683716
+target_window = 250
+steps_per_second = 30.0
+input_lag_frames = 3
+observation_noise = 0.07000000029802322
+noise_level = 1.0
+velocity_noise = 0.0
+acceleration_noise = 0.0
+progress_noise = 0.019999999552965164
+noise_correlation = 0.699999988079071
+noise_spike_prob = 0.019999999552965164
+noise_spike_scale = 5.0
+noise_quantization = 0.004000000189989805
+noise_sticky_prob = 0.05000000074505806
+ema_position_alpha = 0.30000001192092896
+ema_velocity_alpha = 0.15000000596046448
+ema_acceleration_alpha = 0.10000000149011612
+filter_cutoff_hz = 0.0
+reward_progress_gain = 1.0
+reward_progress_loss = 4.0
+reward_catch_bonus = 2.0
+reward_fail_penalty = -10.0
+ga_population = 500
+ga_generations = 2500
+ga_eval_episodes = 35
+ga_elitism = 5
+ga_mutation_rate = 0.10000000149011612
+ga_mutation_scale = 0.15000000596046448
+ga_crossover_rate = 0.699999988079071
+ga_immigrant_rate = 0.05000000074505806
