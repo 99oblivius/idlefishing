@@ -53,6 +53,9 @@ anyhow = "1"
 # Random (for dataset shuffling)
 rand = "0.8"
 
+# Parallel iteration (GA training)
+rayon = "1.10"
+
 # Time (for archive timestamps)
 chrono = "0.4"
 

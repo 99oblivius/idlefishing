@@ -2170,6 +2170,7 @@ dependencies = [
  "ort",
  "pipewire",
  "rand 0.8.5",
+ "rayon",
  "safetensors 0.4.5",
  "serde",
  "serde_json",
