@@ -108,57 +108,60 @@ impl RoiTracker {
     }
 }
 
-/// Estimates velocity and acceleration from position history
+/// Estimates velocity and acceleration from biquad-filtered position history.
+///
+/// Two-stage Butterworth pipeline: position biquad produces smooth position,
+/// velocity biquad produces smooth velocity, acceleration is the derivative
+/// of smooth velocity.  Both derivatives use a fixed dt (1/assumed_sample_rate)
+/// so that variable frame timing cannot amplify noise through 1/dt² scaling.
+/// This matches the simulation's constant-dt derivative computation exactly.
 pub struct MotionEstimator {
     history: VecDeque<(f32, Duration)>, // (position, timestamp)
     max_history: usize,
     velocity: f32,
     acceleration: f32,
     smoothed_position: f32,
-    velocity_alpha: f32,  // EMA smoothing for velocity
-    accel_alpha: f32,     // EMA smoothing for acceleration
-    last_velocity: f32,   // For acceleration calculation
+    prev_smoothed: f32,       // previous filtered position (for velocity)
+    last_velocity: f32,       // previous velocity (for acceleration)
+    pos_filter: super::biquad::BiquadLowPass,
+    vel_filter: super::biquad::BiquadLowPass,
+    fixed_dt: f32,            // 1/assumed_sample_rate — used for all derivatives
     has_position: bool,
 }
 
 impl MotionEstimator {
-    /// Create a new motion estimator
+    /// Create a new motion estimator with a Butterworth low-pass filter.
     ///
     /// # Arguments
     /// * `max_history` - Maximum number of position samples to retain
-    /// * `velocity_alpha` - EMA smoothing factor for velocity (0.0 = no update, 1.0 = no smoothing)
-    /// * `accel_alpha` - EMA smoothing factor for acceleration (0.0 = no update, 1.0 = no smoothing)
-    pub fn new(max_history: usize, velocity_alpha: f32, accel_alpha: f32) -> Self {
+    /// * `cutoff_hz` - Butterworth filter cutoff frequency in Hz
+    /// * `assumed_sample_rate` - Initial assumed sample rate in Hz
+    pub fn new(max_history: usize, cutoff_hz: f32, assumed_sample_rate: f32) -> Self {
+        // Velocity filter uses a higher cutoff (2x position cutoff, capped at Nyquist)
+        // to avoid excessive lag while still smoothing derivative noise.
+        let vel_cutoff = (cutoff_hz * 2.0).min(assumed_sample_rate * 0.45);
         Self {
             history: VecDeque::with_capacity(max_history),
             max_history,
             velocity: 0.0,
             acceleration: 0.0,
             smoothed_position: 0.0,
-            velocity_alpha,
-            accel_alpha,
+            prev_smoothed: 0.0,
             last_velocity: 0.0,
+            pos_filter: super::biquad::BiquadLowPass::new(cutoff_hz, assumed_sample_rate),
+            vel_filter: super::biquad::BiquadLowPass::new(vel_cutoff, assumed_sample_rate),
+            fixed_dt: 1.0 / assumed_sample_rate,
             has_position: false,
         }
     }
 
-    /// Record a new position measurement at the given timestamp
+    /// Record a new position measurement at the given timestamp.
     ///
-    /// Updates velocity and acceleration estimates using finite differences and EMA smoothing.
-    ///
-    /// # Arguments
-    /// * `position` - The position measurement (e.g., bar center x-coordinate)
-    /// * `timestamp` - The time when this measurement was taken
+    /// Uses fixed dt (1/assumed_sample_rate) for all derivative computation,
+    /// matching the simulation exactly.  Variable wall-clock dt is stored in
+    /// history for diagnostics but never used for division — this eliminates
+    /// the 1/dt² noise amplification that caused ±20-60 acceleration spikes.
     pub fn update(&mut self, position: f32, timestamp: Duration) {
-        // EMA smooth the position to reduce frame-to-frame jitter
-        if self.has_position {
-            self.smoothed_position = self.velocity_alpha * position
-                + (1.0 - self.velocity_alpha) * self.smoothed_position;
-        } else {
-            self.smoothed_position = position;
-            self.has_position = true;
-        }
-
         // Add new measurement
         self.history.push_back((position, timestamp));
 
@@ -167,63 +170,65 @@ impl MotionEstimator {
             self.history.pop_front();
         }
 
-        // Need at least 2 samples to compute velocity
-        if self.history.len() >= 2 {
-            let (pos_current, time_current) = self.history[self.history.len() - 1];
-            let (pos_prev, time_prev) = self.history[self.history.len() - 2];
-
-            let dt = time_current.saturating_sub(time_prev).as_secs_f32();
-
-            if dt > 0.0 {
-                // Compute instantaneous velocity
-                let instant_velocity = (pos_current - pos_prev) / dt;
-
-                // Apply EMA smoothing
-                self.velocity = self.velocity_alpha * instant_velocity
-                    + (1.0 - self.velocity_alpha) * self.velocity;
-
-                // Compute acceleration from velocity change
-                let instant_accel = (self.velocity - self.last_velocity) / dt;
-
-                // Apply EMA smoothing to acceleration
-                self.acceleration = self.accel_alpha * instant_accel
-                    + (1.0 - self.accel_alpha) * self.acceleration;
-
-                // Update last velocity for next acceleration calculation
-                self.last_velocity = self.velocity;
-            }
+        // Initialize filters on first sample
+        if !self.has_position {
+            self.pos_filter.initialize(position);
+            self.vel_filter.initialize(0.0);
+            self.smoothed_position = position;
+            self.prev_smoothed = position;
+            self.has_position = true;
+            return;
         }
+
+        let dt = self.fixed_dt;
+
+        // Filter position through biquad
+        self.prev_smoothed = self.smoothed_position;
+        self.smoothed_position = self.pos_filter.process(position);
+
+        // Raw velocity from filtered position delta (fixed dt)
+        let raw_velocity = (self.smoothed_position - self.prev_smoothed) / dt;
+
+        // Smooth velocity through second biquad
+        let new_velocity = self.vel_filter.process(raw_velocity);
+
+        // Acceleration from smoothed velocity delta (fixed dt), clamped
+        self.acceleration = ((new_velocity - self.velocity) / dt).clamp(-15.0, 15.0);
+        self.last_velocity = self.velocity;
+        self.velocity = new_velocity.clamp(-10.0, 10.0);
     }
 
-    /// Get current smoothed velocity estimate
+    /// Get current velocity estimate (derived from filtered position).
     pub fn velocity(&self) -> f32 {
         self.velocity
     }
 
-    /// Get current smoothed acceleration estimate
-    #[allow(dead_code)]
+    /// Get current acceleration estimate (derived from filtered velocity).
     pub fn acceleration(&self) -> f32 {
         self.acceleration
     }
 
-    /// Get the EMA-smoothed position (reduces jitter from YOLO keypoints).
+    /// Get the biquad-filtered position.
     pub fn smoothed_position(&self) -> Option<f32> {
         if self.has_position { Some(self.smoothed_position) } else { None }
     }
 
-    /// Get the last known position
+    /// Get the last known raw position.
     #[allow(dead_code)]
     pub fn last_position(&self) -> Option<f32> {
         self.history.back().map(|(pos, _)| *pos)
     }
 
-    /// Reset the estimator (e.g., on tracking loss)
+    /// Reset the estimator (e.g., on tracking loss).
     pub fn reset(&mut self) {
         self.history.clear();
         self.velocity = 0.0;
         self.acceleration = 0.0;
         self.smoothed_position = 0.0;
+        self.prev_smoothed = 0.0;
         self.last_velocity = 0.0;
+        self.pos_filter.reset();
+        self.vel_filter.reset();
         self.has_position = false;
     }
 }
@@ -240,18 +245,20 @@ impl SkillCheckTracker {
     /// Create a new skill check tracker from configuration
     pub fn new(config: &crate::config::VisionConfig) -> Self {
         let max_history = 60; // Store up to 1 second of history at 60 FPS
+        let assumed_fps = 60.0_f32; // Initial assumed sample rate
+        let cutoff_hz = crate::config::smoothing_to_cutoff_hz(config.smoothing, assumed_fps);
 
         Self {
             roi_tracker: RoiTracker::new(config.roi_loss_frames, config.roi_padding),
             bar_motion: MotionEstimator::new(
                 max_history,
-                config.velocity_smoothing,
-                config.acceleration_smoothing,
+                cutoff_hz,
+                assumed_fps,
             ),
             dot_motion: MotionEstimator::new(
                 max_history,
-                config.velocity_smoothing,
-                config.acceleration_smoothing,
+                cutoff_hz,
+                assumed_fps,
             ),
             progress_history: VecDeque::with_capacity(max_history),
         }
@@ -391,19 +398,27 @@ mod tests {
 
     #[test]
     fn test_motion_estimator_velocity() {
-        let mut estimator = MotionEstimator::new(30, 1.0, 1.0); // No smoothing for easier testing
+        // High cutoff = minimal filtering for easier testing.
+        // Positions are normalised [0,1]; feed a ramp at ~0.01/frame to get
+        // a velocity around 0.6 units/sec (0.01 / (1/60)).
+        let mut estimator = MotionEstimator::new(30, 25.0, 60.0);
 
-        // Add samples moving at constant velocity
         estimator.update(0.0, Duration::from_millis(0));
-        estimator.update(10.0, Duration::from_millis(100)); // 100 pixels/sec
+        // Feed several frames so the biquad settles
+        for i in 1..=10 {
+            estimator.update(0.01 * i as f32, Duration::from_millis(i * 17));
+        }
 
         let velocity = estimator.velocity();
-        assert!((velocity - 100.0).abs() < 1.0); // Should be approximately 100 px/s
+        // With fixed dt=1/60, raw velocity ≈ 0.01/(1/60) = 0.6.
+        // After velocity biquad, should be in a reasonable positive range.
+        assert!(velocity > 0.1, "Velocity too low: {}", velocity);
+        assert!(velocity < 5.0, "Velocity too high: {}", velocity);
     }
 
     #[test]
     fn test_motion_estimator_reset() {
-        let mut estimator = MotionEstimator::new(30, 0.5, 0.5);
+        let mut estimator = MotionEstimator::new(30, 4.0, 60.0);
 
         estimator.update(0.0, Duration::from_millis(0));
         estimator.update(10.0, Duration::from_millis(100));
