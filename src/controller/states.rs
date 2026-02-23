@@ -24,12 +24,7 @@ impl std::fmt::Display for FishingPhase {
     }
 }
 
-/// Actions the controller can take.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Action {
-    Press,
-    Release,
-}
+pub use crate::brain::Action;
 
 /// Input signals from the vision pipeline.
 pub struct VisionSignals {

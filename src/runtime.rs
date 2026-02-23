@@ -417,7 +417,7 @@ async fn game_loop(
                 } else if let Some(ref mut client) = input_client {
                     tracing::debug!(phase = %cur_phase, ?action, "Controller action");
                     match action {
-                        crate::controller::states::Action::Press => {
+                        crate::brain::Action::Press => {
                             if cur_phase == FishingPhase::SkillCheck {
                                 // During SkillCheck, controller only issues safety releases.
                                 // A press here is unexpected — use raw press.
@@ -427,7 +427,7 @@ async fn game_loop(
                                 if let Err(e) = client.click() { tracing::warn!("click failed: {:#}", e); }
                             }
                         }
-                        crate::controller::states::Action::Release => {
+                        crate::brain::Action::Release => {
                             if let Err(e) = client.release() { tracing::warn!("release failed: {:#}", e); }
                         }
                     }
