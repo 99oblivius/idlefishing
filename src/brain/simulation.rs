@@ -450,7 +450,7 @@ pub enum SimTrainingMsg {
         episodes_completed: u32,
         final_mean_reward: f32,
         training_time_secs: f64,
-        model_path: String,
+        model_path: std::path::PathBuf,
     },
 }
 
@@ -459,7 +459,7 @@ pub enum SimTrainingMsg {
 // ---------------------------------------------------------------------------
 
 pub fn run_pretraining(
-    model_path: String,
+    model_path: std::path::PathBuf,
     sim_cfg: SimulationConfig,
     neural_cfg: NeuralConfig,
     training_cfg: TrainingConfig,
@@ -738,7 +738,7 @@ fn evaluate_genome(
 
 /// Run GA pre-training: evolve a population of genomes to maximize fish-in-bar fitness.
 pub fn run_ga_pretraining(
-    model_path: String,
+    model_path: std::path::PathBuf,
     sim_cfg: SimulationConfig,
     tx: async_channel::Sender<SimTrainingMsg>,
     stop: Arc<AtomicBool>,
@@ -933,7 +933,7 @@ fn tournament_select<'a>(
 }
 
 /// Save a flat genome into a NeuralBrain VarMap and write to disk.
-fn save_genome_to_model(genome: &[f32], model_path: &str, _sim_cfg: &SimulationConfig) {
+fn save_genome_to_model(genome: &[f32], model_path: &std::path::Path, _sim_cfg: &SimulationConfig) {
     use candle_core::{DType, Device, Tensor};
 
     let device = Device::cuda_if_available(0).unwrap_or(Device::Cpu);
@@ -942,7 +942,7 @@ fn save_genome_to_model(genome: &[f32], model_path: &str, _sim_cfg: &SimulationC
     // Use a temp path so it doesn't load existing weights (we're replacing everything).
     let brain_config = BrainConfig {
         active: crate::config::BrainActive::Neural,
-        model_path: model_path.to_string(),
+        model_path: model_path.to_path_buf(),
     };
     let neural_cfg = crate::config::NeuralConfig::default();
     let training_cfg = TrainingConfig::default();
@@ -981,5 +981,5 @@ fn save_genome_to_model(genome: &[f32], model_path: &str, _sim_cfg: &SimulationC
     }
 
     brain.force_save();
-    tracing::info!("GA: saved best genome to {}", model_path);
+    tracing::info!("GA: saved best genome to {}", model_path.display());
 }

@@ -167,7 +167,7 @@ pub struct NeuralBrain {
     learning_rate: f64,
     human_pressing: bool,
     shadow_active: bool,
-    model_path: String,
+    model_path: std::path::PathBuf,
     save_interval_secs: u32,
     last_save: Instant,
     training_steps: u64,
@@ -213,18 +213,18 @@ impl NeuralBrain {
 
         // Try to load existing weights
         let model_path = brain_config.model_path.clone();
-        if std::path::Path::new(&model_path).exists() {
+        if model_path.exists() {
             match varmap.load(&model_path) {
                 Ok(()) => {
                     // Rebuild Linear layers from the loaded VarMap so the network
                     // actually uses the loaded weights (not the initial random ones).
                     net.sync_from_varmap(&varmap, &device);
-                    tracing::info!("Loaded weights: {}", model_path);
+                    tracing::info!("Loaded weights: {}", model_path.display());
                 }
                 Err(e) => tracing::warn!("Weights load failed (arch change?): {:#}", e),
             }
         } else {
-            tracing::info!("Fresh start, no weights at {}", model_path);
+            tracing::info!("Fresh start, no weights at {}", model_path.display());
         }
 
         Self {
@@ -509,11 +509,11 @@ impl NeuralBrain {
     }
 
     fn save_weights(&self) {
-        if let Some(parent) = std::path::Path::new(&self.model_path).parent() {
+        if let Some(parent) = self.model_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         match self.varmap.save(&self.model_path) {
-            Ok(()) => tracing::debug!("Saved brain weights to {}", self.model_path),
+            Ok(()) => tracing::debug!("Saved brain weights to {}", self.model_path.display()),
             Err(e) => tracing::warn!("Failed to save brain weights: {:#}", e),
         }
     }

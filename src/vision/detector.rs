@@ -79,8 +79,8 @@ impl YoloDetector {
     /// Returns Ok(None) if file doesn't exist (graceful fallback),
     /// Ok(Some(detector)) if loaded successfully,
     /// Err on actual failures
-    pub fn load(path: &str, input_size: u32, confidence: f32, bite_confidence: Option<f32>, bar_confidence: Option<f32>) -> Result<Option<Self>> {
-        if !std::path::Path::new(path).exists() {
+    pub fn load(path: &std::path::Path, input_size: u32, confidence: f32, bite_confidence: Option<f32>, bar_confidence: Option<f32>) -> Result<Option<Self>> {
+        if !path.exists() {
             return Ok(None);
         }
 

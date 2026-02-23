@@ -4270,7 +4270,7 @@ fn open_simulation_dialog(
                         let sim_cfg = sim_cfg.clone();
                         std::thread::spawn(move || {
                             crate::brain::simulation::run_ga_pretraining(
-                                model_path,
+                                model_path.into(),
                                 sim_cfg,
                                 tx,
                                 stop,
@@ -4321,7 +4321,7 @@ fn open_simulation_dialog(
                 }
                 std::thread::spawn(move || {
                     crate::brain::simulation::run_pretraining(
-                        model_path,
+                        model_path.into(),
                         sim_cfg,
                         neural_cfg,
                         training_cfg,
@@ -4400,7 +4400,7 @@ fn open_simulation_dialog(
                                      Model saved: {}",
                                     episodes_completed, mins, secs,
                                     final_mean_reward,
-                                    model_path,
+                                    model_path.display(),
                                 );
                                 ("Pre-Training Complete", body)
                             } else {
@@ -4511,7 +4511,7 @@ fn open_simulation_dialog(
                 std::thread::spawn(move || {
                     let brain_config = crate::config::BrainConfig {
                         active: BrainActive::Neural,
-                        model_path,
+                        model_path: model_path.into(),
                     };
                     let mut brain = crate::brain::neural::NeuralBrain::new(
                         &brain_config, &neural_cfg, &training_cfg,
@@ -5589,7 +5589,7 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
     {
         let cfg = crate::config::Config::load(PathBuf::from("config.toml")).unwrap_or_default();
         let p = std::path::Path::new(&cfg.brain.model_path);
-        let label = p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| cfg.brain.model_path.clone());
+        let label = p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| cfg.brain.model_path.to_string_lossy().into_owned());
         model_menu_btn.set_label(&label);
     }
     let model_popover = gtk4::Popover::new();
@@ -5648,8 +5648,8 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
 
                 let select_btn = gtk4::Button::with_label(&fname);
                 select_btn.set_hexpand(true);
-                let is_active = entry_path.to_string_lossy() == current_model
-                    || format!("{}", entry_path.display()) == current_model;
+                let is_active = entry_path.to_string_lossy() == current_model.to_string_lossy()
+                    || format!("{}", entry_path.display()) == current_model.to_string_lossy().as_ref();
                 if is_active {
                     select_btn.add_css_class("suggested-action");
                 }
@@ -5674,7 +5674,7 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                     let fname = fname.clone();
                     select_btn.connect_clicked(move |_| {
                         if let Ok(mut cfg) = crate::config::Config::load(PathBuf::from("config.toml")) {
-                            cfg.brain.model_path = format!("{}", entry_path.display());
+                            cfg.brain.model_path = entry_path.clone();
                             if let Err(e) = cfg.save("config.toml") {
                                 tracing::warn!("Failed to save model selection: {:#}", e);
                             }
@@ -5696,7 +5696,7 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                         let model_path = format!("{}", entry_path.display());
                         // Select this model in config
                         if let Ok(mut cfg) = crate::config::Config::load(PathBuf::from("config.toml")) {
-                            cfg.brain.model_path = model_path.clone();
+                            cfg.brain.model_path = model_path.clone().into();
                             let _ = cfg.save("config.toml");
                         }
                         menu_btn.set_label(&fname);
@@ -5790,10 +5790,9 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                                 }
 
                                 // Update config if this was the active model
-                                let old_path_str = format!("{}", entry_path.display());
                                 if let Ok(mut cfg) = crate::config::Config::load(PathBuf::from("config.toml")) {
-                                    if cfg.brain.model_path == old_path_str {
-                                        cfg.brain.model_path = format!("{}", new_path.display());
+                                    if cfg.brain.model_path == entry_path {
+                                        cfg.brain.model_path = new_path.clone();
                                         let _ = cfg.save("config.toml");
                                     }
                                 }
@@ -5893,7 +5892,7 @@ fn build_ui(app: &gtk4::Application, data_dir: PathBuf) {
                 // Update config to point to the new model path
                 let _ = std::fs::create_dir_all("models/brains");
                 if let Ok(mut cfg) = crate::config::Config::load(PathBuf::from("config.toml")) {
-                    cfg.brain.model_path = model_path.clone();
+                    cfg.brain.model_path = model_path.clone().into();
                     if let Err(e) = cfg.save("config.toml") {
                         tracing::warn!("Failed to save new model path: {:#}", e);
                     }
@@ -7801,7 +7800,7 @@ fn draw_agent_page(cr: &cairo::Context, width: f64, height: f64, state: &Annotat
     let live = &state.live_data;
     let stats = [
         ("Model status", if model_exists { "loaded" } else { "fresh" }.to_string()),
-        ("Weight file", brain_cfg.model_path.clone()),
+        ("Weight file", brain_cfg.model_path.to_string_lossy().into_owned()),
         ("Active brain", brain_cfg.active.to_string()),
         ("Pipeline", if state.pipeline_running { "running" } else if state.pipeline_loading { "loading..." } else { "stopped" }.to_string()),
         ("FPS", format!("{:.1}", live.fps)),

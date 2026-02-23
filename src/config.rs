@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -97,7 +97,7 @@ pub struct VisionConfig {
 
     // YOLO object detection
     /// Path to ONNX model file.
-    pub model_path: String,
+    pub model_path: PathBuf,
     /// Minimum confidence threshold for YOLO detections.
     pub detection_confidence: f32,
     /// Per-class confidence: bite indicator (overrides detection_confidence when set).
@@ -112,7 +112,7 @@ pub struct VisionConfig {
     /// Path to bar profiler CNN model (safetensors). When set, replaces
     /// classical HSV analysis for bar/fish detection.
     #[serde(default)]
-    pub bar_cnn_path: String,
+    pub bar_cnn_path: PathBuf,
 }
 
 /// Controller state machine configuration
@@ -140,7 +140,7 @@ pub struct BrainConfig {
     /// Active brain type
     pub active: BrainActive,
     /// Path to neural network model
-    pub model_path: String,
+    pub model_path: PathBuf,
 }
 
 /// Training configuration for neural network
@@ -492,14 +492,14 @@ impl Default for VisionConfig {
             smoothing: 50.0,
 
             // YOLO
-            model_path: String::new(),
+            model_path: PathBuf::new(),
             detection_confidence: 0.25,
             bite_confidence: None,
             bar_confidence: None,
             model_input_size: 640,
 
             // Bar profiler CNN
-            bar_cnn_path: String::new(),
+            bar_cnn_path: PathBuf::new(),
         }
     }
 }
@@ -529,7 +529,7 @@ impl Default for BrainConfig {
     fn default() -> Self {
         Self {
             active: BrainActive::Heuristic,
-            model_path: "models/brains/brain.safetensors".to_string(),
+            model_path: PathBuf::from("models/brains/brain.safetensors"),
         }
     }
 }

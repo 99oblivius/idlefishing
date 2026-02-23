@@ -121,7 +121,7 @@ impl VisionPipeline {
     pub fn new(config: VisionConfig) -> Self {
         let tracker = tracker::SkillCheckTracker::new(&config);
 
-        let detector = if config.model_path.is_empty() {
+        let detector = if config.model_path.as_os_str().is_empty() {
             None
         } else {
             match detector::YoloDetector::load(
@@ -132,13 +132,13 @@ impl VisionPipeline {
                 config.bar_confidence,
             ) {
                 Ok(Some(det)) => {
-                    tracing::info!("YOLO detector loaded: {}", config.model_path);
+                    tracing::info!("YOLO detector loaded: {}", config.model_path.display());
                     Some(det)
                 }
                 Ok(None) => {
                     tracing::warn!(
                         "YOLO model not found at '{}'",
-                        config.model_path
+                        config.model_path.display()
                     );
                     None
                 }
@@ -150,8 +150,8 @@ impl VisionPipeline {
         };
 
         // Load bar profiler CNN if configured.
-        let (bar_cnn, bar_cnn_device) = if !config.bar_cnn_path.is_empty()
-            && std::path::Path::new(&config.bar_cnn_path).exists()
+        let (bar_cnn, bar_cnn_device) = if !config.bar_cnn_path.as_os_str().is_empty()
+            && config.bar_cnn_path.exists()
         {
             let device = Device::new_cuda(0).unwrap_or(Device::Cpu);
             let mut varmap = VarMap::new();
@@ -160,7 +160,7 @@ impl VisionPipeline {
                 Ok(model) => {
                     match varmap.load(&config.bar_cnn_path) {
                         Ok(()) => {
-                            tracing::info!("Bar CNN loaded: {}", config.bar_cnn_path);
+                            tracing::info!("Bar CNN loaded: {}", config.bar_cnn_path.display());
                             (Some(model), device)
                         }
                         Err(e) => {
@@ -175,8 +175,8 @@ impl VisionPipeline {
                 }
             }
         } else {
-            if !config.bar_cnn_path.is_empty() {
-                tracing::warn!("Bar CNN model not found at '{}'", config.bar_cnn_path);
+            if !config.bar_cnn_path.as_os_str().is_empty() {
+                tracing::warn!("Bar CNN model not found at '{}'", config.bar_cnn_path.display());
             }
             (None, Device::Cpu)
         };
