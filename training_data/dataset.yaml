@@ -1,5 +1,5 @@
 # Auto-generated dataset config (YOLO-pose with 4 corner keypoints)
-path: /home/livia/idlefishing/training_data
+path: .
 train: images/train
 val: images/val
 

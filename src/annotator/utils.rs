@@ -547,9 +547,9 @@ pub(super) fn prepare_dataset(
     }
 
     // Step 7: Write dataset.yaml
-    let yaml_content = format!(
-        "# Auto-generated dataset config (YOLO-pose with 4 corner keypoints)\n\
-         path: {}\n\
+    let yaml_content = "\
+         # Auto-generated dataset config (YOLO-pose with 4 corner keypoints)\n\
+         path: .\n\
          train: images/train\n\
          val: images/val\n\
          \n\
@@ -559,9 +559,7 @@ pub(super) fn prepare_dataset(
          names:\n\
          \x20 0: bite\n\
          \x20 1: skillbar\n\
-         \x20 2: progressbar\n",
-        std::fs::canonicalize(data_dir)?.display()
-    );
+         \x20 2: progressbar\n";
     std::fs::write(data_dir.join("dataset.yaml"), yaml_content)?;
     log("Written dataset.yaml");
     log("Dataset ready.");

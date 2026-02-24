@@ -59,7 +59,7 @@ def create_dataset_yaml(data_dir: Path) -> Path:
         return yaml_path
 
     content = f"""# Auto-generated dataset config (YOLO-pose with 4 corner keypoints)
-path: {data_dir.resolve()}
+path: .
 train: images/train
 val: images/val
 

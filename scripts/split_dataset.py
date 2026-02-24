@@ -202,7 +202,7 @@ def main():
     # Write dataset.yaml (YOLO-pose format with keypoint config)
     yaml_path = data_dir / "dataset.yaml"
     yaml_content = f"""# Auto-generated dataset config (YOLO-pose with 4 corner keypoints)
-path: {data_dir.resolve()}
+path: .
 train: images/train
 val: images/val
 

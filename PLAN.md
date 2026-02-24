@@ -2,24 +2,27 @@
 
 ## Project Overview
 
-Automate a Stardew Valley-style fishing minigame inside VRChat using computer vision and machine learning. The tool captures the screen on Hyprland/Wayland, detects game elements via a YOLO pose model (with classical CV fallback), controls the fishing bar via VRChat's OSC interface, provides a layer-shell debug overlay, and uses a GTK4 annotation/training GUI.
+Automate a Stardew Valley-style fishing minigame inside VRChat using computer vision and machine learning. The tool captures the screen on Hyprland/Wayland, detects game elements via a YOLO pose model, controls the fishing bar via xdotool mouse injection, provides a layer-shell debug overlay, and uses a GTK4 annotation/training GUI with three modes (detector, profiler, agent).
 
 ## Technical Foundation
 
 ### Technology Stack
 
-- **Language:** Rust (pure Rust CV + YOLO/ONNX inference)
+- **Language:** Rust (pure Rust CV + YOLO/ONNX inference + Candle neural network)
 - **Compositor:** Hyprland (wlroots-based, Wayland)
-- **GPU:** NVIDIA (CUDA available via ONNX Runtime)
+- **GPU:** NVIDIA (CUDA available via ONNX Runtime and Candle)
 - **Screen Capture:** PipeWire via `ashpd` portal API (SHM buffers); fallback: `grim` subprocess
-- **Image Processing:** `image` + `imageproc` + `palette` (color spaces) + `nalgebra` (homography)
+- **Image Processing:** `image` + `nalgebra` (homography)
 - **Object Detection:** YOLOv8-nano-pose via ONNX Runtime with CUDA EP (4-corner keypoint detection)
-- **Training:** Ultralytics Python framework (`scripts/train_yolo.py`), trained model exported to ONNX
-- **Input:** VRChat OSC (`/input/UseRight` on UDP localhost:9000) via `rosc`
+- **Bar Profiler CNN:** Candle (`candle-core` + `candle-nn`) with CUDA, split-head CNN for bar/fish position regression
+- **Neural Controller:** Candle-based ActorCritic with PPO training + DAgger human integration
+- **Training:** Ultralytics Python framework (`scripts/train_yolo.py`) for YOLO; Candle for bar CNN and agent brain
+- **Input:** xdotool mouse button injection (`mousedown`/`mouseup` to target window)
 - **Overlay:** GTK4 + `gtk4-layer-shell` + Cairo for debug drawing
-- **Annotation:** GTK4 interactive corrector with zoom/pan/corner-drag/edge-drag
-- **RL Framework:** `tch-rs` (PyTorch bindings) - optional, for future neural controller
+- **Annotation:** GTK4 interactive corrector with three modes: detector (corner annotation), profiler (bar CNN labeling), agent (simulation training)
+- **Simulation:** Pure-Rust physics simulator for PPO + GA pre-training
 - **Async Runtime:** Tokio (separate thread from GTK4 GLib main loop)
+- **Parallelism:** Rayon (GA population evaluation)
 
 ### System Requirements
 
@@ -27,7 +30,8 @@ Automate a Stardew Valley-style fishing minigame inside VRChat using computer vi
 - NVIDIA GPU with CUDA support
 - PipeWire running as the video/audio server
 - `xdg-desktop-portal-hyprland` (for screencast portal)
-- VRChat running with OSC enabled
+- VRChat running (target window for xdotool)
+- `xdotool` installed (mouse injection)
 - `grim` installed (fallback capture)
 - Python 3.14+ with ultralytics in `.venv` (for YOLO training only)
 
@@ -48,17 +52,17 @@ IDLE --> WAITING_FOR_BITE --> BITE_DETECTED --> SKILL_CHECK --> CAUGHT --> IDLE
 **States:**
 
 1. **IDLE** - Click to cast fishing rod.
-2. **WAITING_FOR_BITE** - Watch for exclamation circle (detected via FRST radial symmetry with Hough circle fallback).
+2. **WAITING_FOR_BITE** - Watch for exclamation circle (bite indicator detected by YOLO).
 3. **BITE_DETECTED** - Click to hook the fish. Must happen within the bite window.
-4. **SKILL_CHECK** - The main minigame. YOLO detects bars + keypoints, perspective correction normalizes positions, brain decides press/release.
-5. **CAUGHT** - 3-stage: wait, click to collect, wait, return to IDLE.
+4. **SKILL_CHECK** - The main minigame. YOLO detects bar corners, bar CNN infers positions, brain decides press/release.
+5. **CAUGHT** - Click to collect, wait, return to IDLE.
 6. **LOST** - Fish escaped or timeout. Cooldown then return to IDLE.
 
 **Error Recovery:**
 - Timeout in WAITING_FOR_BITE (30s configurable): return to IDLE, re-cast.
-- Timeout in BITE_DETECTED (2s): return to IDLE.
-- Vision loss during SKILL_CHECK for N frames (10 configurable): transition to LOST.
-- Progress reaches 0: transition to LOST.
+- Timeout in BITE_DETECTED (1s): return to IDLE.
+- Vision loss during SKILL_CHECK for >1s: if progress <= 20% recast, else treat as CAUGHT.
+- Release on SkillCheck exit acts as a game cast, so Lost can skip to WaitingForBite.
 
 ### Skill Check Mechanics
 
@@ -86,26 +90,30 @@ The skill check is a vertical bar minigame rendered **in 3D perspective** within
 
 ```
 Main Thread:  GTK4 (GLib main loop)
-              - Annotator/corrector UI (default command)
+              - Annotator UI (3 modes: detector, profiler, agent)
               - Overlay window (layer-shell, when Run is active)
-              - Training dialog with live plot
+              - Training dialogs (YOLO, bar CNN, simulation)
 
 Thread 2:     Tokio runtime (multi-threaded)
               - Task A: PipeWire capture loop (blocking thread)
               - Task B: Vision pipeline (dedicated thread with rendezvous channels)
-              - Task C: Game loop (stream-driven, wakes on frame changes)
+              - Task C: GameLoop struct (stream-driven, wakes on frame changes)
                         Submits frames to vision, collects results,
                         queries window geometry via hyprctl,
+                        runs controller state machine + brain decisions,
+                        sends actions via InputClient (xdotool),
                         builds OverlayState, sends to GTK4
 
-Future:       Controller + Brain integration in game loop
-              Training thread (std::thread) for neural controller
+Thread 3:     Override detector (evdev BTN_LEFT monitor, std::thread)
+              Monitors mouse for human left-click override during skill check
 ```
 
 **Communication:**
 - GTK4 <-> Tokio: `async-channel` (GTK4 cannot use Tokio channels)
 - Between Tokio tasks: `tokio::sync::watch` (latest-frame), rendezvous channels
 - Vision worker: dedicated thread with `std::sync::mpsc` rendezvous pair
+- Runtime <-> Annotator: `RuntimeHandles` struct bundles shared `Arc` handles (confidence atomics, profiler capture flag/channel, pipeline ready flag, agent live data)
+- Human override: `std::sync::mpsc` channel from evdev thread to game loop
 
 ### Data Flow
 
@@ -115,58 +123,61 @@ Screen --> [PipeWire capture] --> RGB Frame (watch channel)
                                        v
                               [vision worker thread]
                                        |
-                           +-----------+-----------+
-                           |                       |
-                    [YOLO fast path]      [classical fallback]
-                    (ONNX Runtime)        (FRST + Hough + edges
-                                           + 4 bar detectors)
-                           |                       |
-                           +-----------+-----------+
+                              [YOLO ONNX inference]
+                              (3 classes: bite, skillbar, progressbar)
                                        |
                                        v
                               [perspective correction]
-                              (DLT homography from keypoints)
+                              (DLT homography from 4 keypoints)
                                        |
                                        v
-                              [internal element detection]
-                              (HSV column scan: bar, dot, progress)
+                              [bar profile sampling]
+                              (bilinear-interpolated strip from quad)
+                                       |
+                                       v
+                              [Bar CNN inference] (Candle)
+                              (3 scalars: bar_top, bar_bottom, fish)
+                                       |
+                                       v
+                              [biquad Butterworth smoothing]
+                              (position + derived velocity/acceleration)
                                        |
                                        v
                                   VisionResult
                                        |
-                              [game loop] --> OverlayState --> [GTK4 overlay]
+                              [GameLoop::run()]
                                        |
-                                       v (future)
-                              [controller state machine]
+                              [FishingController::update()]
+                              (state machine: 6 phases)
                                        |
-                                       v (future)
-                                  [brain] --> OSC --> VRChat
+                                       v
+                              [Brain::decide()]
+                              (SkillCheckInput → Action)
+                                       |
+                                       v
+                              [InputClient] --> xdotool --> VRChat
+                                       |
+                                       v
+                              OverlayState --> [GTK4 overlay]
+                              AgentLiveData --> [GTK4 annotator]
 ```
 
 ---
 
 ## Vision Pipeline
 
-### Detection: YOLO Fast Path (Primary)
+### Detection: YOLO (Only Path)
 
 A YOLOv8-nano-pose model trained on game screenshots detects three classes with 4-corner keypoints each:
 - **Class 0: bite** - exclamation circle indicator
 - **Class 1: skillbar** - the wider skill check bar
 - **Class 2: progressbar** - the narrower progress gauge
 
-Each detection includes a bounding box + 4 keypoints (TL, TR, BR, BL corners with visibility flags). The keypoints feed directly into the homography computation.
+Each detection includes a bounding box + 4 keypoints (TL, TR, BR, BL corners with visibility flags). The keypoints feed directly into the homography computation. There is no classical vision fallback -- YOLO is the only detection path.
 
 **Model:** `models/detector.onnx` (YOLOv8-nano-pose, exported from Ultralytics)
 **Inference:** ONNX Runtime with CUDA EP (exhaustive conv search, TF32, NHWC, conv bias fusion)
 **Input:** 640x640 letterboxed RGB
-
-### Detection: Classical Fallback
-
-When YOLO is unavailable or fails, the classical pipeline runs:
-
-1. **Bite detection:** FRST radial symmetry (primary) → brightness blob (secondary) → Hough circle (tertiary)
-2. **Bar detection cascade:** Hough line pairs → edge-based contour quads → brightness-based → color-based
-3. **Parallel pair matching:** length similarity, parallelism, adjacency, orientation
 
 ### Perspective Correction
 
@@ -176,18 +187,85 @@ From the 4 corner keypoints of each bar:
 3. Apply same transform to both bars (shared 3D plane)
 4. Validate: check area and collinearity constraints
 
-### Internal Element Detection
+### Bar Profile Sampling
 
-After perspective correction, within the canonical bar space:
-- **Player bar:** HSV column scan for the widest bright region spanning the bar width
-- **Fish dot:** Detection by elimination (subtract background and player bar, find remaining blob)
-- **Progress fill:** Horizontal boundary detection between filled and unfilled regions
+After perspective correction, `sample_bar_profile()` extracts a 20x256 RGB strip from the skill bar quad using bilinear-interpolated lerp along the quad's long edges. This strip is the input to the bar CNN.
 
-### Motion Tracking
+### Bar CNN Inference
 
-- `MotionEstimator`: EMA-smoothed position, velocity (finite difference), acceleration
-- `SkillCheckTracker`: combines ROI tracking + two motion estimators + progress history
-- `RoiTracker`: lock/track/loss with configurable padding and loss frame threshold
+A Candle-based CNN (~82K params) regresses 3 scalar positions from the 20x256 profile strip:
+- **bar_top** and **bar_bottom** (player bar edges) via a shared-backbone bar head
+- **fish** position via a deeper fish-specific head
+
+Architecture:
+```
+Shared backbone:
+  Conv2d(3→16, 3x3, stride=2) → Conv2d(16→32) → Conv2d(32→64)
+  GAP over width (preserve height) → Conv1d(64→32, stride=2) → Flatten(512)
+
+Bar head:  Dropout(0.25) → Linear(512→32) → ReLU → Linear(32→2)
+Fish head: Dropout(0.25) → Linear(512→64) → ReLU → Dropout → Linear(64→32) → ReLU → Linear(32→1)
+```
+
+### Smoothing
+
+Biquad second-order Butterworth low-pass filters (Direct Form II Transposed) smooth position signals and produce consistent velocity/acceleration derivatives. These replaced EMA chains, eliminating the live/sim mismatch where live derived velocity from raw deltas while sim derived from smoothed deltas.
+
+Cutoff frequency is configurable via a `smoothing` percentage (0-100%) mapped log-linearly to Hz (27 Hz raw to 1 Hz heavy).
+
+### State Representation
+
+`SkillCheckState` uses nested sub-structs:
+- `BarState` — top, position, bottom, velocity, acceleration (smoothed)
+- `FishState` — position, velocity, acceleration (smoothed)
+- `RawPositions` — unfiltered bar/fish positions for ghost overlay
+- `DebugData` — column strips, row indices, green mask, sampled grid for overlay
+
+---
+
+## Neural Controller
+
+### Architecture
+
+Shared-trunk ActorCritic network built with Candle:
+- **Input:** 10 derived features from `build_features()`:
+  0. gap (fish - bar center), 1. signed_edge_dist, 2. bar_position, 3. bar_velocity (tanh-scaled),
+  4. bar_acceleration, 5. dot_position, 6. dot_velocity, 7. dot_acceleration, 8. bar_size, 9. progress
+- **Trunk:** Linear(10→H1, ReLU) → Linear(H1→H2, ReLU) (default H1=32, H2=16)
+- **Actor head:** Linear(H2→1) → Sigmoid → P(press)
+- **Critic head:** Linear(H2→1) → V(s) state value
+- **Weights:** Safetensors format (`models/brains/brain.safetensors`)
+
+### Training: PPO with DAgger
+
+Live training during gameplay using Proximal Policy Optimization:
+- Trajectory buffer accumulates (state, action, reward, log_prob, value) tuples per skill-check round
+- GAE advantage estimation (gamma, lambda configurable)
+- Clipped surrogate objective with value loss + entropy bonus
+- Optional DAgger: when human overrides (detected via evdev BTN_LEFT), the brain enters shadow mode -- it continues inference but actions are not sent to the game. Human actions are recorded as behavioral cloning targets with weighted BC loss.
+- Configurable: `freeze_weights = true` disables live updates (inference-only mode)
+
+### Simulation Pre-Training
+
+Pure-Rust physics simulator (`brain/simulation.rs`, ~965 lines) runs thousands of episodes per second to bootstrap the PPO brain before live gameplay.
+
+**Physics model:**
+- Gravity pulls bar down, button press applies thrust upward
+- Damping, max velocity, configurable bounce at boundaries
+- Fish moves between random targets with ease-in/out over random durations + pauses
+
+**Observation filter:**
+- Correlated noise (IIR low-pass on white noise) + occasional spikes
+- Quantization, sticky frames (repeat previous detection)
+- Velocity/acceleration derived from noisy position deltas
+- Configurable noise level, correlation, spike probability
+
+**Training pipeline:**
+1. **GA (Genetic Algorithm):** Rayon-parallel population evaluation → tournament selection → crossover + mutation → immigration (anti-stagnation). Finds a reasonable initial weight vector.
+2. **PPO refinement:** Fine-tunes the GA-seeded brain with standard PPO on simulated episodes.
+3. **Reward shaping:** Progress-based (gain/loss multipliers, catch bonus, fail penalty).
+
+**Configuration:** All physics, noise, reward, and GA parameters are in `SimulationConfig` with sane defaults.
 
 ---
 
@@ -214,15 +292,13 @@ training_data/
 
 ### Data Collection
 
-The `collect` command captures training data via evdev mouse buttons:
+The GTK4 "Collect" dialog captures training data via evdev mouse buttons:
 - Mouse4 (BTN_SIDE): single bite snapshot
 - Mouse5 (BTN_EXTRA): 6-frame skillbar sequence over 10 seconds
 
-Also available via the GTK4 "Collect" dialog with Start/Stop toggle.
-
 ### Annotation Workflow
 
-The GTK4 annotator (`correct` command, default) provides:
+The GTK4 annotator (detector mode) provides:
 - Interactive corner dragging with magnifier loupe
 - Edge dragging (slides both corners along the edge's tangent)
 - Whole-quad panning
@@ -234,19 +310,28 @@ The GTK4 annotator (`correct` command, default) provides:
 - CCW vertex ordering validation
 - Exports both JSON sidecars and YOLO `.txt` labels
 
+### Bar Profiler Workflow
+
+The profiler mode provides a labeling pipeline for the bar CNN:
+- Captures 20x256 profile strips during live gameplay
+- Labels 3 scalar positions (bar_top, bar_bottom, fish) with onion-skin overlay
+- Trains the Candle CNN with weighted loss (fish position is harder)
+- Per-epoch metrics: train/val loss, MAE per scalar
+- Early stopping with patience
+
 ### Training Configuration
 
-Training is launched from the GTK4 "Training" dialog or via `python scripts/train_yolo.py`.
+YOLO training is launched from the GTK4 "Training" dialog or via `python scripts/train_yolo.py`.
 
 **Current augmentation settings** (tuned for HUD elements):
 - `mosaic: 0.0` - disabled (stitching breaks HUD context)
 - `mixup: 0.0` - disabled (blending breaks HUD context)
 - `copy_paste: 0.0` - disabled
 - `fliplr: 0.0` / `flipud: 0.0` - disabled (orientation-sensitive)
-- `degrees: 15.0` - rotation ±15° (mild)
-- `scale: 0.3` - scale jitter ±30%
-- `translate: 0.1` - translation ±10%
-- `shear: 4.0` - shear ±4°
+- `degrees: 15.0` - rotation +/-15deg (mild)
+- `scale: 0.3` - scale jitter +/-30%
+- `translate: 0.1` - translation +/-10%
+- `shear: 4.0` - shear +/-4deg
 - `perspective: 0.0004` - perspective warp
 - `hsv_h: 0.0` - no hue shift (UI colors meaningful)
 - `hsv_s: 0.25` / `hsv_v: 0.25` - mild brightness/saturation for weather variation
@@ -264,12 +349,14 @@ Training is launched from the GTK4 "Training" dialog or via `python scripts/trai
 
 ---
 
-## VRChat OSC Interface
+## Input System
 
-- **Protocol:** UDP to 127.0.0.1:9000
-- **Press:** `/input/UseRight` with `Int(1)`
-- **Release:** `/input/UseRight` with `Int(0)`
-- **Constraint:** Must send `Int(0)` between consecutive `Int(1)` messages (enforced in `OscClient`)
+Mouse button injection into the target VRChat window via `xdotool`:
+- **Window targeting:** `xdotool search --name <title>` finds the window ID at startup
+- **Press:** `xdotool mousedown --window <id> 1`
+- **Release:** `xdotool mouseup --window <id> 1`
+- **Click:** Press + 50ms hold + release (for cast/hook/collect)
+- **Guard:** `is_pressed` flag prevents duplicate press/release events
 
 ---
 
@@ -279,137 +366,65 @@ GTK4 layer-shell overlay positioned over the VRChat window:
 - Layer: Overlay (renders above all windows)
 - Click-through via empty Cairo input region
 - Positioned via `hyprctl clients -j` window geometry + monitor targeting
-- Renders: detected shape outlines, position markers, velocity arrows, state info panel, progress gauge, debug pixel strips
+- Renders: detected shape outlines, position markers, velocity arrows, state info panel, progress gauge, debug pixel strips, network activation diagram
 - 16ms refresh timer polling `async-channel` from game loop
 - Toggled via "Overlay" button in annotator toolbar (requires "Run" active)
 
 ---
 
-## Current Implementation Status
+## Implementation Status
 
-### Complete
+### Complete (Phases A-C Done)
 
-| Component | Status | Location |
-|-----------|--------|----------|
-| PipeWire capture (SHM) | Done | `src/capture/pipewire.rs` |
-| Grim fallback capture | Done | `src/capture/grim.rs` |
-| Canny edge detection | Done | `src/vision/edges.rs` |
-| Hough Circle Transform | Done | `src/vision/edges.rs` |
-| FRST radial symmetry | Done | `src/vision/radial_symmetry.rs` |
-| Hough Line Transform | Done | `src/vision/line_detect.rs` |
-| Contour/quad detection | Done | `src/vision/shapes.rs` |
-| 4 bar-detection approaches | Done | `src/vision/shapes.rs` |
-| Parallel pair matching | Done | `src/vision/shapes.rs` |
-| Internal element detection | Done | `src/vision/shapes.rs` |
-| DLT homography | Done | `src/vision/perspective.rs` |
-| ROI + motion tracking | Done | `src/vision/tracker.rs` |
-| Bite detection (3 methods) | Done | `src/vision/bite.rs` |
-| Color utilities | Done | `src/vision/color.rs` |
-| YOLO detector (ONNX/CUDA) | Done | `src/vision/detector.rs` |
-| Vision pipeline coordinator | Done | `src/vision/mod.rs` |
-| Layer-shell overlay | Done | `src/overlay/mod.rs` |
-| Cairo debug renderer | Done | `src/overlay/renderer.rs` |
-| OSC client | Done | `src/osc.rs` |
-| State machine (6 states) | Done | `src/controller/mod.rs` |
-| PID controller | Done | `src/brain/pid.rs` |
-| Heuristic controller | Done | `src/brain/heuristic.rs` |
-| Brain trait | Done | `src/brain/mod.rs` |
-| Replay buffer | Done | `src/trainer/replay_buffer.rs` |
-| Reward computation | Done | `src/trainer/reward.rs` |
-| Configuration system | Done | `src/config.rs` |
-| Runtime / game loop | Done | `src/runtime.rs` |
-| Daemon mode (start/stop/status) | Done | `src/runtime.rs` |
-| GTK4 annotator | Done | `src/annotator.rs` |
-| Training data collection | Done | `src/annotator.rs` + `src/main.rs` |
-| YOLO training script | Done | `scripts/train_yolo.py` |
-| Training dialog + live plot | Done | `src/annotator.rs` |
-| CLI (7 subcommands) | Done | `src/main.rs` |
+| Component | Location |
+|-----------|----------|
+| PipeWire capture (SHM) | `src/capture/pipewire.rs` |
+| Grim fallback capture | `src/capture/grim.rs` |
+| YOLO detector (ONNX/CUDA) | `src/vision/detector.rs` |
+| Vision pipeline coordinator | `src/vision/mod.rs` |
+| Quad detection, internal elements | `src/vision/shapes.rs` |
+| DLT homography, bar profile sampling | `src/vision/perspective.rs` |
+| ROI + motion tracking | `src/vision/tracker.rs` |
+| Bite detection | `src/vision/bite.rs` |
+| Biquad Butterworth filter | `src/vision/biquad.rs` |
+| Layer-shell overlay | `src/overlay/mod.rs` |
+| Cairo debug renderer | `src/overlay/renderer.rs` |
+| xdotool input client | `src/input.rs` |
+| State machine (6 phases) | `src/controller/mod.rs` |
+| FishingPhase, VisionSignals, Action re-export | `src/controller/states.rs` |
+| Brain trait, Action enum, build_features() | `src/brain/mod.rs` |
+| Neural ActorCritic (PPO + DAgger) | `src/brain/neural.rs` |
+| Human override detector (evdev) | `src/brain/override_detector.rs` |
+| Simulation pre-training (PPO + GA) | `src/brain/simulation.rs` |
+| Bar CNN (Candle, training + inference) | `src/trainer/bar_cnn.rs` |
+| Configuration (typed enums, PathBuf paths) | `src/config.rs` |
+| GameLoop struct + RuntimeHandles | `src/runtime.rs` |
+| GTK4 annotator (3-mode: detector/profiler/agent) | `src/annotator/` (10 submodules) |
+| YOLO training script | `scripts/train_yolo.py` |
+| Entry point + CUDA preloading | `src/main.rs` |
 
-### Not Yet Connected
+### Phase A: Wire Up Automation -- DONE
 
-| Gap | Description |
-|-----|-------------|
-| Controller in game loop | `FishingController` exists but is not invoked in `runtime::game_loop()` |
-| Brain in game loop | `Brain::decide()` is not called — system detects but does not automate |
-| OSC in game loop | `OscClient` is not instantiated in the runtime |
+Controller, brain, and input client are instantiated in `runtime.rs`. The `GameLoop` struct wires VisionResult through FishingController, calls Brain::decide() during SKILL_CHECK, and sends press/release via InputClient. Shadow mode with human override detection is operational.
 
-### Stubbed (Not Started)
+### Phase B: Data Recording -- DONE
 
-| Component | Location | Purpose |
-|-----------|----------|---------|
-| Neural net inference | `src/brain/neural.rs` | Neural network brain via tch-rs |
-| Model weight sync | `src/brain/model_sync.rs` | Arc<RwLock> model swapping |
-| Human override detection | `src/brain/override_detector.rs` | Mouse click override during skill check |
-| Gameplay recorder | `src/trainer/recorder.rs` | Records (state, action, reward) to disk |
-| Dataset management | `src/trainer/dataset.rs` | Loads/weights recorded sessions |
-| Training thread | `src/trainer/training_thread.rs` | Background RL training |
-| Offline training | `src/trainer/train.rs` | Batch training pipeline |
+PPO trajectory buffer in `neural.rs` records (state, action, reward, log_prob, value) tuples during live gameplay. Shadow mode activates on human BTN_LEFT override (evdev), recording human actions as DAgger behavioral cloning targets.
 
----
+### Phase C: Neural Controller -- DONE
 
-## Remaining Phases
+ActorCritic network with PPO training (Candle, safetensors). Simulation pre-training with GA seed + PPO refinement produces a baseline brain. Live PPO updates during gameplay with optional weight freezing.
 
-### Phase A: Wire Up Automation (Next)
+### Phase D: Polish -- Done
 
-**Goal:** Connect the existing controller, brain, and OSC into the game loop so the bot actually plays.
-
-**Tasks:**
-
-1. **Instantiate controller + brain + OSC in `runtime::game_loop()`**
-   - Create `FishingController`, `OscClient`, and the configured `Brain` (heuristic or PID)
-   - After receiving `VisionResult`, feed it into `FishingController::update()`
-   - During SKILL_CHECK, call `brain.decide()` and send press/release via `OscClient`
-   - Map `VisionResult` fields to `VisionSignals` for the controller
-
-2. **State machine integration testing**
-   - Run full loop: IDLE → cast → WAITING_FOR_BITE → bite → SKILL_CHECK → brain control
-   - Verify state transitions in logs
-   - Tune timeouts against real VRChat gameplay
-
-3. **Add brain selection to GUI**
-   - The `--brain` CLI flag already exists; wire it into the annotator's "Run" button
-   - Show current brain + state in overlay info panel
-
-**Exit criteria:** Bot automatically casts, detects bites, hooks fish, and controls the skill check bar using PID or heuristic brain. Catches at least some fish end-to-end.
-
-### Phase B: Data Recording and Human-in-the-Middle
-
-**Goal:** Record gameplay for future neural network training.
-
-**Tasks:**
-
-1. **Implement `recorder.rs`** - Record `Transition` structs during live gameplay
-2. **Implement `dataset.rs`** - Load/weight recorded sessions for training
-3. **Implement `override_detector.rs`** - Detect human mouse clicks during skill check
-4. **Add observation mode** - Human plays, system records state/action/reward tuples
-5. **Add assisted mode** - Brain controls, human can override via mouse
-
-**Exit criteria:** Can record full fishing sessions. Human overrides are detected and flagged. 1000+ transitions accumulated.
-
-### Phase C: Neural Network Controller
-
-**Goal:** Train and deploy a neural network that outperforms PID.
-
-**Tasks:**
-
-1. **Implement `neural.rs`** - Input(7) → Dense(64, ReLU) → Dense(32, ReLU) → Dense(1, Sigmoid)
-2. **Implement `model_sync.rs`** - Arc<RwLock<CModule>> for concurrent read/write
-3. **Implement `training_thread.rs`** - Background thread sampling from replay buffer
-4. **Implement `train.rs`** - Offline batch training on accumulated data
-5. **Live concurrent training** - Training thread improves model during gameplay
-
-**Exit criteria:** Neural net achieves >60% catch rate on easy fish. Model improves during sessions.
-
-### Phase D: Polish
-
-**Goal:** Production-ready tool.
-
-**Tasks:**
-
-1. **Performance profiling** - Ensure <50ms end-to-end latency
-2. **Config hot-reload** - Watch config.toml for changes
-3. **Improve YOLO model** - More training data, harder fish patterns
-4. **PipeWire restore token** - Auto-persist to config.toml (currently logged but not saved)
+| Task | Status |
+|------|--------|
+| Bar CNN pipeline (YOLO corners -> profile strip -> CNN positions) | Done |
+| Biquad Butterworth smoothing (replaced EMA chains) | Done |
+| Simulation pre-training with realistic noise model | Done |
+| Profiler labeling workflow in annotator | Done |
+| Agent training UI in annotator | Done |
+| Improve YOLO model (more data, harder fish) | Ongoing |
 
 ---
 
@@ -422,55 +437,65 @@ idlefishing/
 ├── PLAN.md                        # This file
 ├── config.toml                    # Runtime configuration
 ├── models/
-│   └── detector.onnx              # Trained YOLO pose model
-├── yolov8n-pose.pt                # Base weights for training
+│   ├── detector.onnx              # Trained YOLO pose model
+│   └── brains/
+│       └── brain.safetensors      # Trained neural brain weights
 ├── scripts/
 │   ├── train_yolo.py              # YOLO training + ONNX export
 │   ├── split_dataset.py           # Dataset splitting utility
-│   ├── training_monitor.py        # Standalone training plot (superseded by GUI)
 │   └── requirements.txt           # Python dependencies
 ├── src/
-│   ├── main.rs                    # CLI entry point (7 subcommands), GTK4+Tokio init
-│   ├── config.rs                  # Configuration loading (serde + toml)
-│   ├── runtime.rs                 # Async runtime, game loop, daemon/IPC
-│   ├── annotator.rs               # GTK4 annotation corrector + training dialog
-│   ├── osc.rs                     # VRChat OSC UDP client
+│   ├── main.rs                    # Entry point, CUDA preloading, launches annotator
+│   ├── config.rs                  # Typed config (enums: CaptureBackend, BrainActive,
+│   │                              #   AnnotatorMode, ProfilerScalar; PathBuf paths;
+│   │                              #   SimulationConfig, NeuralConfig, AnnotatorConfig)
+│   ├── runtime.rs                 # GameLoop struct, RuntimeHandles, capture loop,
+│   │                              #   vision worker, controller+brain+input wiring
+│   ├── input.rs                   # xdotool mouse button injection (press/release/click)
+│   ├── annotator/
+│   │   ├── mod.rs                 # GTK4 app build_ui, mode dispatch
+│   │   ├── types.rs               # Annotation, LabelSidecar, TrainingMode,
+│   │   │                          #   ProfilerLabel, DragMode, constants
+│   │   ├── utils.rs               # Geometry, file I/O, YOLO conversion, dataset prep
+│   │   ├── charts.rs              # TrainingMetrics, ChartScale, draw_chart,
+│   │   │                          #   parse_results_csv
+│   │   ├── dialogs.rs             # ANSI helpers, poll channels, training progress
+│   │   ├── profiler.rs            # Bar profile labeling workflow
+│   │   ├── state.rs               # AnnotatorState struct + impl
+│   │   ├── drawing.rs             # GTK4 cairo drawing for all three modes
+│   │   ├── detector.rs            # YOLO training and data collection dialogs
+│   │   └── agent.rs               # Simulation training and model management
 │   ├── capture/
 │   │   ├── mod.rs                 # FrameSource trait, backend auto-detection
 │   │   ├── pipewire.rs            # PipeWire SHM capture via ashpd
 │   │   └── grim.rs                # Fallback: grim subprocess capture
 │   ├── vision/
-│   │   ├── mod.rs                 # Pipeline coordinator (YOLO fast path + classical)
-│   │   ├── detector.rs            # YOLO ONNX Runtime inference (feature-gated)
-│   │   ├── edges.rs               # Canny edges, Hough Circle Transform
-│   │   ├── shapes.rs              # Quad detection, parallel pairs, 4 bar detectors
-│   │   ├── line_detect.rs         # Hough Line Transform + rectangle reconstruction
-│   │   ├── radial_symmetry.rs     # FRST bite detection
-│   │   ├── perspective.rs         # DLT homography, perspective correction
-│   │   ├── tracker.rs             # ROI tracking, EMA motion estimation
-│   │   ├── bite.rs                # Bite detection (FRST + blob + Hough)
-│   │   └── color.rs               # HSV utilities for disambiguation
+│   │   ├── mod.rs                 # Pipeline coordinator, VisionResult,
+│   │   │                          #   SkillCheckState (BarState, FishState,
+│   │   │                          #   RawPositions, DebugData)
+│   │   ├── detector.rs            # YOLO ONNX Runtime inference (CUDA EP)
+│   │   ├── shapes.rs              # Quad detection, internal element detection
+│   │   ├── perspective.rs         # DLT homography, sample_bar_profile()
+│   │   ├── tracker.rs             # ROI tracking, motion estimation
+│   │   ├── bite.rs                # Bite detection
+│   │   └── biquad.rs              # Butterworth low-pass filter
 │   ├── overlay/
 │   │   ├── mod.rs                 # Layer-shell window, GTK4 app, channel receiver
 │   │   └── renderer.rs            # Cairo debug drawing
 │   ├── controller/
-│   │   ├── mod.rs                 # State machine (6 states + transitions)
-│   │   └── states.rs              # State/action/signal definitions
+│   │   ├── mod.rs                 # FishingController state machine (6 phases)
+│   │   └── states.rs              # FishingPhase enum, VisionSignals, re-exports Action
 │   ├── brain/
-│   │   ├── mod.rs                 # Brain trait, Action enum, SkillCheckInput
-│   │   ├── pid.rs                 # PID controller with anti-windup
-│   │   ├── heuristic.rs           # Simple rule-based baseline
-│   │   ├── neural.rs              # [STUB] Neural net inference
-│   │   ├── model_sync.rs          # [STUB] Model weight synchronization
-│   │   └── override_detector.rs   # [STUB] Human override detection
+│   │   ├── mod.rs                 # Brain trait, Action enum, SkillCheckInput,
+│   │   │                          #   build_features(), AgentLiveData, create_brain()
+│   │   ├── neural.rs              # PPO ActorCritic with DAgger, trajectory buffer
+│   │   ├── override_detector.rs   # evdev BTN_LEFT human override monitor
+│   │   └── simulation.rs          # SimEnvironment, ObservationFilter,
+│   │                              #   PPO + GA pre-training (~965 lines)
 │   └── trainer/
 │       ├── mod.rs                 # Module declarations
-│       ├── replay_buffer.rs       # Thread-safe circular buffer
-│       ├── reward.rs              # Reward computation
-│       ├── recorder.rs            # [STUB] Gameplay recorder
-│       ├── dataset.rs             # [STUB] Dataset management
-│       ├── training_thread.rs     # [STUB] Background training thread
-│       └── train.rs               # [STUB] Offline training pipeline
+│       └── bar_cnn.rs             # Candle CNN model, training, dataset,
+│                                  #   augmentation, inference (~82K params)
 ├── training_data/
 │   ├── dataset.yaml               # YOLO dataset config
 │   ├── images/{train,val}/        # ~290 annotated screenshots
@@ -487,9 +512,7 @@ idlefishing/
 
 ```toml
 [features]
-default = ["yolo"]
 ml = ["tch"]
-yolo = ["ort", "ndarray_017"]
 
 [dependencies]
 # Screen capture
@@ -498,25 +521,27 @@ pipewire = "0.8"
 
 # Image processing
 image = "0.25"
-imageproc = "0.25"
-palette = "0.7"
 
 # Math
 nalgebra = "0.33"
-ndarray = "0.16"
 
-# ML inference (YOLO, default)
-ort = { version = "2.0.0-rc.11", features = ["cuda"], optional = true }
-ndarray_017 = { package = "ndarray", version = "0.17", optional = true }
-
-# ML training (neural controller, optional)
+# ML (optional - requires libtorch)
 tch = { version = "0.17", optional = true }
 
-# Input
-rosc = "0.10"
+# CNN training (candle — native Rust, no Python dependency)
+candle-core = { version = "0.9", features = ["cuda"] }
+candle-nn = "0.9"
+safetensors = "0.4"
+
+# YOLO object detection (requires ONNX Runtime)
+ort = { version = "2.0.0-rc.11", features = ["cuda"] }
+ndarray = "0.16"
+ndarray_017 = { package = "ndarray", version = "0.17" }
+
+# Input device (evdev) for human override detection
 evdev = "0.12"
 
-# UI / Overlay
+# Overlay
 gtk4 = "0.9"
 gtk4-layer-shell = "0.4"
 cairo-rs = "0.20"
@@ -525,36 +550,43 @@ cairo-rs = "0.20"
 tokio = { version = "1", features = ["full"] }
 async-channel = "2"
 
-# CLI & Config
-clap = { version = "4", features = ["derive"] }
+# Config
 toml = "0.8"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 
-# Logging & Errors
+# Logging
 tracing = "0.1"
 tracing-subscriber = "0.3"
+
+# Error handling
 anyhow = "1"
 
-# Utilities
+# Random
 rand = "0.8"
+
+# Parallel iteration (GA training)
+rayon = "1.10"
+
+# Time
 chrono = "0.4"
-libc = "0.2"
-bincode = "1"
+
+# Serialization
+serde_json = "1"
+
+[dev-dependencies]
+criterion = "0.5"
 ```
 
 ---
 
 ## Success Metrics
 
-| Milestone | Metric | Target |
-|-----------|--------|--------|
-| Capture | Latency | <20ms per frame |
-| YOLO detection | mAP50-95 | >0.85 (achieved: 0.893) |
-| YOLO inference | Latency | <10ms with CUDA |
-| Classical fallback | Detection rate | >80% of frames |
-| Phase A | End-to-end automation | Catches some fish |
-| Phase A | PID catch rate (easy) | >50% |
-| Phase B | Recording pipeline | 1000+ transitions |
-| Phase C | Neural net catch rate | >60% easy fish |
-| Phase D | End-to-end latency | <50ms |
+| Milestone | Metric | Target | Status |
+|-----------|--------|--------|--------|
+| Capture | Latency | <20ms per frame | Achieved |
+| YOLO detection | mAP50-95 | >0.85 | Achieved (0.893) |
+| YOLO inference | Latency | <10ms with CUDA | Achieved |
+| Phase A | End-to-end automation | Catches some fish | Done |
+| Phase B | Recording pipeline | PPO trajectory buffer | Done |
+| Phase C | Neural net controller | PPO + GA pre-training | Done |
+| Phase D | Polish and tooling | Complete | Done |
