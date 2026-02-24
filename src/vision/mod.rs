@@ -43,57 +43,77 @@ pub struct VisionResult {
     pub cuda_active: bool,
 }
 
+/// Player bar state (smoothed positions and dynamics).
+#[derive(Debug, Clone)]
+pub struct BarState {
+    /// Top edge (0.0 = bottom, 1.0 = top). Clamped to [0,1].
+    pub top: f32,
+    /// Center position (0.0 = bottom, 1.0 = top).
+    pub position: f32,
+    /// Bottom edge (0.0 = bottom, 1.0 = top). Clamped to [0,1].
+    pub bottom: f32,
+    /// Smoothed velocity (units per second).
+    pub velocity: f32,
+    /// Smoothed acceleration (units per second²).
+    pub acceleration: f32,
+}
+
+/// Fish dot state (smoothed position and dynamics).
+#[derive(Debug, Clone)]
+pub struct FishState {
+    /// Position (0.0 = bottom, 1.0 = top).
+    pub position: f32,
+    /// Smoothed velocity (units per second).
+    pub velocity: f32,
+    /// Smoothed acceleration (units per second²).
+    pub acceleration: f32,
+}
+
+/// Raw (unfiltered) positions before biquad filtering, for ghost overlay.
+#[derive(Debug, Clone, Default)]
+pub struct RawPositions {
+    pub bar_position: f32,
+    pub bar_top: f32,
+    pub bar_bottom: f32,
+    pub dot_position: f32,
+}
+
+/// Debug data for overlay column strip visualization.
+#[derive(Debug, Clone, Default)]
+pub struct DebugData {
+    /// Per-row RGB from skill bar center column strip.
+    pub skill_strip: Vec<[u8; 3]>,
+    /// Per-row RGB from progress bar center column strip.
+    pub progress_strip: Vec<[u8; 3]>,
+    /// Raw row indices in warped image for debug markers.
+    pub skill_bar_top_row: u32,
+    pub skill_bar_bottom_row: u32,
+    pub skill_dot_row: u32,
+    pub progress_gauge_top: u32,
+    pub progress_gauge_bottom: u32,
+    pub progress_fill_row: u32,
+    /// Binary green classification mask for progress bar debugging.
+    pub progress_green_mask: Vec<[u8; 3]>,
+    /// Raw 2D sampled grid for skill bar: `[row][col]` RGB pixels.
+    pub skill_grid: Vec<Vec<[u8; 3]>>,
+}
+
 /// Skill-check state extracted from a single frame.
 ///
 /// Positions are normalised to `[0.0, 1.0]` where `0.0` is the bottom of the
 /// respective gauge and `1.0` is the top.
 #[derive(Debug, Clone)]
 pub struct SkillCheckState {
-    /// Player bar top edge (0.0 = bottom, 1.0 = top). Clamped to [0,1].
-    pub bar_top: f32,
-    /// Player bar center (0.0 = bottom, 1.0 = top).
-    pub bar_position: f32,
-    /// Player bar bottom edge (0.0 = bottom, 1.0 = top). Clamped to [0,1].
-    pub bar_bottom: f32,
-    /// Smoothed velocity of the player bar center (units per second).
-    pub bar_velocity: f32,
-    /// Smoothed acceleration of the player bar center (units per second²).
-    pub bar_acceleration: f32,
-    /// Fish dot position (0.0 = bottom, 1.0 = top).
-    pub dot_position: f32,
-    /// Smoothed velocity of the fish dot (units per second).
-    pub dot_velocity: f32,
-    /// Smoothed acceleration of the fish dot (units per second²).
-    pub dot_acceleration: f32,
+    /// Player bar state (position, edges, velocity, acceleration).
+    pub bar: BarState,
+    /// Fish dot state (position, velocity, acceleration).
+    pub fish: FishState,
     /// Progress gauge fill level (0.0 = empty, 1.0 = full).
     pub progress: f32,
-
-    // -- Raw (unfiltered) positions for ghost overlay --
-    /// Raw bar center before biquad filtering.
-    pub raw_bar_position: f32,
-    /// Raw bar top before biquad filtering.
-    pub raw_bar_top: f32,
-    /// Raw bar bottom before biquad filtering.
-    pub raw_bar_bottom: f32,
-    /// Raw fish dot position before biquad filtering.
-    pub raw_dot_position: f32,
-
-    // -- Debug data for overlay column strip visualization --
-    /// Per-row RGB from skill bar center column strip.
-    pub debug_skill_strip: Vec<[u8; 3]>,
-    /// Per-row RGB from progress bar center column strip.
-    pub debug_progress_strip: Vec<[u8; 3]>,
-    /// Raw row indices in warped image for debug markers.
-    pub debug_skill_bar_top_row: u32,
-    pub debug_skill_bar_bottom_row: u32,
-    pub debug_skill_dot_row: u32,
-    pub debug_progress_gauge_top: u32,
-    pub debug_progress_gauge_bottom: u32,
-    pub debug_progress_fill_row: u32,
-    /// Binary green classification mask for progress bar debugging.
-    pub debug_progress_green_mask: Vec<[u8; 3]>,
-    /// Raw 2D sampled grid for skill bar: `[row][col]` RGB pixels.
-    pub debug_skill_grid: Vec<Vec<[u8; 3]>>,
+    /// Raw (unfiltered) positions for ghost overlay.
+    pub raw: RawPositions,
+    /// Debug data for overlay column strip visualization.
+    pub debug: DebugData,
 }
 
 // ---------------------------------------------------------------------------
@@ -207,6 +227,7 @@ impl VisionPipeline {
             let det_result = match det.detect(frame) {
                 Ok(result) => {
                     self.last_detection = Some(result);
+                    // SAFETY: just assigned Some on the line above
                     self.last_detection.as_ref().unwrap()
                 }
                 Err(e) => {
@@ -420,29 +441,37 @@ impl VisionPipeline {
                 None => (Vec::new(), Vec::new(), 0, 0, 0, 0, 0, 0, Vec::new(), Vec::new()),
             };
             skill_check = Some(SkillCheckState {
-                bar_top: bt.clamp(0.0, 1.0),
-                bar_position: smoothed_bar,
-                bar_bottom: bb.clamp(0.0, 1.0),
-                bar_velocity: self.tracker.bar_motion.velocity(),
-                bar_acceleration: self.tracker.bar_motion.acceleration(),
-                dot_position: smoothed_dot,
-                dot_velocity: self.tracker.dot_motion.velocity(),
-                dot_acceleration: self.tracker.dot_motion.acceleration(),
+                bar: BarState {
+                    top: bt.clamp(0.0, 1.0),
+                    position: smoothed_bar,
+                    bottom: bb.clamp(0.0, 1.0),
+                    velocity: self.tracker.bar_motion.velocity(),
+                    acceleration: self.tracker.bar_motion.acceleration(),
+                },
+                fish: FishState {
+                    position: smoothed_dot,
+                    velocity: self.tracker.dot_motion.velocity(),
+                    acceleration: self.tracker.dot_motion.acceleration(),
+                },
                 progress: progress.unwrap_or(0.0),
-                raw_bar_position: bar_position.unwrap_or(0.0),
-                raw_bar_top: bar_top_val.unwrap_or(0.0),
-                raw_bar_bottom: bar_bottom_val.unwrap_or(0.0),
-                raw_dot_position: dot_position.unwrap_or(0.0),
-                debug_skill_strip: d_skill_strip,
-                debug_progress_strip: d_progress_strip,
-                debug_skill_bar_top_row: d_bar_top_row,
-                debug_skill_bar_bottom_row: d_bar_bottom_row,
-                debug_skill_dot_row: d_dot_row,
-                debug_progress_gauge_top: d_gauge_top,
-                debug_progress_gauge_bottom: d_gauge_bottom,
-                debug_progress_fill_row: d_fill_row,
-                debug_progress_green_mask: d_green_mask,
-                debug_skill_grid: d_skill_grid,
+                raw: RawPositions {
+                    bar_position: bar_position.unwrap_or(0.0),
+                    bar_top: bar_top_val.unwrap_or(0.0),
+                    bar_bottom: bar_bottom_val.unwrap_or(0.0),
+                    dot_position: dot_position.unwrap_or(0.0),
+                },
+                debug: DebugData {
+                    skill_strip: d_skill_strip,
+                    progress_strip: d_progress_strip,
+                    skill_bar_top_row: d_bar_top_row,
+                    skill_bar_bottom_row: d_bar_bottom_row,
+                    skill_dot_row: d_dot_row,
+                    progress_gauge_top: d_gauge_top,
+                    progress_gauge_bottom: d_gauge_bottom,
+                    progress_fill_row: d_fill_row,
+                    progress_green_mask: d_green_mask,
+                    skill_grid: d_skill_grid,
+                },
             });
         }
 

@@ -68,6 +68,7 @@ fn main() {
                     let new_ld_path = new_parts.join(":");
                     std::env::set_var("LD_LIBRARY_PATH", &new_ld_path);
                     // Re-exec ourselves so the dynamic linker picks up the new paths
+                    // SAFETY: panic intentional at startup — cannot continue without own path
                     let exe = std::env::current_exe().expect("Failed to get current exe");
                     let args: Vec<String> = std::env::args().collect();
                     tracing::info!("Re-launching with venv NVIDIA CUDA libs in LD_LIBRARY_PATH");

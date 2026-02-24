@@ -207,6 +207,7 @@ impl NeuralBrain {
 
         let mut varmap = VarMap::new();
         let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
+        // SAFETY: static architecture — failure here is a code bug
         let mut net = ActorCritic::new(neural_config.hidden1, neural_config.hidden2, vb)
             .expect("Failed to create ActorCritic");
 

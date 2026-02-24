@@ -250,6 +250,7 @@ fn draw_debug_strips(cr: &Context, base_x: f64, base_y: f64, strips: &[DebugStri
 
         // Determine grid column count (for pixel width calculation).
         let grid_cols = if has_grid {
+            // SAFETY: guarded by has_grid check above
             strip.pixel_grid.as_ref().unwrap()[0].len() as f64
         } else {
             0.0

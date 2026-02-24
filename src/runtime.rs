@@ -111,7 +111,7 @@ pub async fn run_async(
     tracing::info!("Pipeline ready: capture, vision, brain, input all initialized");
 
     // Run the game loop
-    game_loop(
+    GameLoop::new(
         config,
         frame_rx,
         vis_req_tx,
@@ -126,6 +126,7 @@ pub async fn run_async(
         human_override_rx,
         agent_live,
     )
+    .run()
     .await
 }
 
@@ -205,102 +206,112 @@ fn vision_worker(
 // Game loop
 // ---------------------------------------------------------------------------
 
-async fn game_loop(
-    config: Config,
+/// Holds all game loop state, enabling method extraction for readability.
+struct GameLoop<'a> {
+    // -- Channels & shared state --
+    _config: Config,
     frame_rx: watch::Receiver<Arc<RgbImage>>,
     vis_req_tx: std::sync::mpsc::SyncSender<(Arc<RgbImage>, Duration)>,
     vis_res_rx: std::sync::mpsc::Receiver<VisionResult>,
     overlay_tx: async_channel::Sender<OverlayState>,
-    shutdown_rx: &mut watch::Receiver<bool>,
+    shutdown_rx: &'a mut watch::Receiver<bool>,
     profiler_capture_flag: Arc<std::sync::atomic::AtomicBool>,
     profiler_capture_tx: Arc<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<ProfilerCaptureFrame>>>>,
-    brain: &mut Option<Box<dyn brain::Brain>>,
-    controller: &mut Option<FishingController>,
-    input_client: &mut Option<InputClient>,
+    brain: &'a mut Option<Box<dyn brain::Brain>>,
+    controller: &'a mut Option<FishingController>,
+    input_client: &'a mut Option<InputClient>,
     human_override_rx: Option<std::sync::mpsc::Receiver<bool>>,
     agent_live: Arc<std::sync::Mutex<brain::AgentLiveData>>,
-) -> Result<()> {
-    let start_time = Instant::now();
 
-    let window_title = config.overlay.window_title.clone();
-    let mut frame_rx = frame_rx;
-    let mut frame_count: u64 = 0;
-    let mut fps_timer = Instant::now();
-    let mut fps_count: u32 = 0;
-    let mut current_fps: f32 = 0.0;
+    // -- Loop-local state --
+    start_time: Instant,
+    window_title: String,
+    frame_count: u64,
+    fps_timer: Instant,
+    fps_count: u32,
+    current_fps: f32,
+    last_geom_query: Instant,
+    window_geom: Option<WindowGeometry>,
+    human_pressing: bool,
+    last_vision: Option<VisionResult>,
+    vision_frame: Option<Arc<RgbImage>>,
+    pending_vision_frame: Option<Arc<RgbImage>>,
+}
 
-    // Window geometry tracking (throttled to ~2Hz)
-    let mut last_geom_query = Instant::now() - Duration::from_secs(1);
-    let mut window_geom: Option<WindowGeometry> = None;
-
-    // Human override state: tracked locally, dispatched per-phase
-    let mut human_pressing = false;
-
-    tracing::debug!("Game loop started (stream-driven)");
-
-    // Last vision result — reused when a new result isn't ready yet.
-    // This decouples the display/overlay rate from the inference rate:
-    // frames render at PipeWire speed, vision updates whenever CUDA finishes.
-    let mut last_vision: Option<VisionResult> = None;
-
-    // The frame that was last successfully submitted to the vision worker.
-    // When a vision result arrives, this is the frame it was computed from.
-    // Used for profiler capture so corners and pixels are in sync.
-    let mut vision_frame: Option<Arc<RgbImage>> = None;
-    let mut pending_vision_frame: Option<Arc<RgbImage>> = None;
-
-    // Mark initial values as seen so that changed() only fires on actual updates.
-    // Without this, changed() returns immediately every iteration (causing 1000+ fps).
-    let _ = shutdown_rx.borrow_and_update();
-    let _ = frame_rx.borrow_and_update();
-
-    loop {
-        // Wait for a new frame from the capture stream OR a shutdown signal.
-        // This makes the game loop run at exactly the PipeWire stream rate.
-        tokio::select! {
-            result = frame_rx.changed() => {
-                if result.is_err() {
-                    break; // channel closed
-                }
-            },
-            result = shutdown_rx.changed() => {
-                if result.is_err() || *shutdown_rx.borrow_and_update() {
-                    break;
-                }
-            },
+impl<'a> GameLoop<'a> {
+    fn new(
+        config: Config,
+        frame_rx: watch::Receiver<Arc<RgbImage>>,
+        vis_req_tx: std::sync::mpsc::SyncSender<(Arc<RgbImage>, Duration)>,
+        vis_res_rx: std::sync::mpsc::Receiver<VisionResult>,
+        overlay_tx: async_channel::Sender<OverlayState>,
+        shutdown_rx: &'a mut watch::Receiver<bool>,
+        profiler_capture_flag: Arc<std::sync::atomic::AtomicBool>,
+        profiler_capture_tx: Arc<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<ProfilerCaptureFrame>>>>,
+        brain: &'a mut Option<Box<dyn brain::Brain>>,
+        controller: &'a mut Option<FishingController>,
+        input_client: &'a mut Option<InputClient>,
+        human_override_rx: Option<std::sync::mpsc::Receiver<bool>>,
+        agent_live: Arc<std::sync::Mutex<brain::AgentLiveData>>,
+    ) -> Self {
+        let window_title = config.overlay.window_title.clone();
+        Self {
+            _config: config,
+            frame_rx,
+            vis_req_tx,
+            vis_res_rx,
+            overlay_tx,
+            shutdown_rx,
+            profiler_capture_flag,
+            profiler_capture_tx,
+            brain,
+            controller,
+            input_client,
+            human_override_rx,
+            agent_live,
+            start_time: Instant::now(),
+            window_title,
+            frame_count: 0,
+            fps_timer: Instant::now(),
+            fps_count: 0,
+            current_fps: 0.0,
+            last_geom_query: Instant::now() - Duration::from_secs(1),
+            window_geom: None,
+            human_pressing: false,
+            last_vision: None,
+            vision_frame: None,
+            pending_vision_frame: None,
         }
+    }
 
-        if *shutdown_rx.borrow() {
-            break;
-        }
+    /// Acquire the latest frame from the capture stream.
+    fn acquire_frame(&mut self) -> (Arc<RgbImage>, Duration) {
+        let frame = self.frame_rx.borrow_and_update().clone();
+        let timestamp = self.start_time.elapsed();
+        self.frame_count += 1;
+        (frame, timestamp)
+    }
 
-        // 1. Get latest frame
-        let frame = frame_rx.borrow_and_update().clone();
-        let timestamp = start_time.elapsed();
-        frame_count += 1;
-
-        // 2. Submit frame to vision worker (non-blocking).
-        //    If the worker is still busy, the frame is dropped (try_send Full).
-        match vis_req_tx.try_send((frame.clone(), timestamp)) {
+    /// Submit a frame to the vision worker (non-blocking, drops if busy).
+    /// Returns `false` if the channel is disconnected.
+    fn dispatch_vision(&mut self, frame: &Arc<RgbImage>, timestamp: Duration) -> bool {
+        match self.vis_req_tx.try_send((frame.clone(), timestamp)) {
             Ok(()) => {
-                // Track which frame the worker is processing
-                pending_vision_frame = Some(frame.clone());
+                self.pending_vision_frame = Some(frame.clone());
             }
             Err(std::sync::mpsc::TrySendError::Full(_)) => {} // worker busy, skip
             Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
                 tracing::error!("Vision request channel closed");
-                break;
+                return false;
             }
         }
 
-        // 3. Collect latest vision result (non-blocking).
-        //    Drain all pending results, keep the freshest one.
+        // Drain all pending results, keep the freshest one.
         loop {
-            match vis_res_rx.try_recv() {
+            match self.vis_res_rx.try_recv() {
                 Ok(result) => {
-                    last_vision = Some(result);
-                    // This result was computed from the pending frame
-                    vision_frame = pending_vision_frame.take();
+                    self.last_vision = Some(result);
+                    self.vision_frame = self.pending_vision_frame.take();
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -309,33 +320,33 @@ async fn game_loop(
                 }
             }
         }
+        true
+    }
 
-        // Use latest vision result, or a default if vision hasn't produced one yet.
-        // The controller must still run (cast/hook/collect don't need vision).
-        let empty_vision = VisionResult::default();
-        let vision_result = last_vision.as_ref().unwrap_or(&empty_vision);
-
-        // 4. Query window geometry (throttled to every ~500ms)
-        if last_geom_query.elapsed() >= Duration::from_millis(500) {
-            window_geom = query_game_window(&window_title);
-            last_geom_query = Instant::now();
+    /// Query window geometry (throttled to every ~500ms).
+    fn update_window_geometry(&mut self) {
+        if self.last_geom_query.elapsed() >= Duration::from_millis(500) {
+            self.window_geom = query_game_window(&self.window_title);
+            self.last_geom_query = Instant::now();
         }
+    }
 
-        // 5. FPS tracking
-        fps_count += 1;
-        let fps_elapsed = fps_timer.elapsed();
+    /// Update FPS counter and log status once per second.
+    fn update_fps(&mut self, frame: &Arc<RgbImage>, vision_result: &VisionResult) {
+        self.fps_count += 1;
+        let fps_elapsed = self.fps_timer.elapsed();
         if fps_elapsed >= Duration::from_secs(1) {
-            current_fps = fps_count as f32 / fps_elapsed.as_secs_f32();
-            fps_count = 0;
-            fps_timer = Instant::now();
+            self.current_fps = self.fps_count as f32 / fps_elapsed.as_secs_f32();
+            self.fps_count = 0;
+            self.fps_timer = Instant::now();
 
-            let (gx, gy, gw, gh) = if let Some(ref g) = window_geom {
+            let (gx, gy, gw, gh) = if let Some(ref g) = self.window_geom {
                 (g.x, g.y, g.w as i32, g.h as i32)
             } else {
                 (0, 0, 0, 0)
             };
             tracing::debug!(
-                fps = format!("{:.1}", current_fps),
+                fps = format!("{:.1}", self.current_fps),
                 frame = format!("{}x{}", frame.width(), frame.height()),
                 window = format!("{}x{}+{}+{}", gw, gh, gx, gy),
                 bite = vision_result.bite_detected,
@@ -346,98 +357,94 @@ async fn game_loop(
                 "Status"
             );
         }
+    }
 
-        // 5b. Profiler capture: sample bar profile images when flag is set
-        // Uses vision_frame (the frame that produced the detection) so corners
-        // and pixels are guaranteed in sync — no lag mismatch.
-        if profiler_capture_flag.load(std::sync::atomic::Ordering::Relaxed) {
-            if let (Some(ref pair), Some(ref vframe)) = (&vision_result.bar_pair, &vision_frame) {
-                // Throttle to ~6 FPS (every ~166ms)
-                static LAST_PROFILER_CAPTURE: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(0);
-                let now_ms = timestamp.as_millis() as u64;
-                let last_ms = LAST_PROFILER_CAPTURE.load(std::sync::atomic::Ordering::Relaxed);
-                if now_ms.saturating_sub(last_ms) >= 166 {
-                    LAST_PROFILER_CAPTURE.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+    /// Sample bar profile images for the profiler labeling pipeline (throttled ~6 FPS).
+    fn maybe_capture_profiler(&self, vision_result: &VisionResult, timestamp: Duration) {
+        if !self.profiler_capture_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        if let (Some(ref pair), Some(ref vframe)) = (&vision_result.bar_pair, &self.vision_frame) {
+            static LAST_PROFILER_CAPTURE: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let now_ms = timestamp.as_millis() as u64;
+            let last_ms = LAST_PROFILER_CAPTURE.load(std::sync::atomic::Ordering::Relaxed);
+            if now_ms.saturating_sub(last_ms) >= 166 {
+                LAST_PROFILER_CAPTURE.store(now_ms, std::sync::atomic::Ordering::Relaxed);
 
-                    // Sample 20×256 RGB profile from the matched frame
-                    let corners = &pair.skill_bar.corners;
-                    let corners_arr = [corners[0], corners[1], corners[2], corners[3]];
-                    let profile_img = crate::vision::perspective::sample_bar_profile_rgb(
-                        vframe, &corners_arr, 20, 256,
-                    );
+                let corners = &pair.skill_bar.corners;
+                let corners_arr = [corners[0], corners[1], corners[2], corners[3]];
+                let profile_img = crate::vision::perspective::sample_bar_profile_rgb(
+                    vframe, &corners_arr, 20, 256,
+                );
 
-                    // Include classical scalar detections as initial labels
-                    let (det_bar_top, det_bar_bottom, det_fish) =
-                        if let Some(ref sc) = vision_result.skill_check {
-                            (Some(sc.bar_top), Some(sc.bar_bottom), Some(sc.dot_position))
-                        } else {
-                            (None, None, None)
-                        };
-
-                    let capture_frame = ProfilerCaptureFrame {
-                        image: profile_img,
-                        detected_bar_top: det_bar_top,
-                        detected_bar_bottom: det_bar_bottom,
-                        detected_fish: det_fish,
+                let (det_bar_top, det_bar_bottom, det_fish) =
+                    if let Some(ref sc) = vision_result.skill_check {
+                        (Some(sc.bar.top), Some(sc.bar.bottom), Some(sc.fish.position))
+                    } else {
+                        (None, None, None)
                     };
 
-                    // Send through channel (non-blocking, drop if full)
-                    if let Ok(guard) = profiler_capture_tx.lock() {
-                        if let Some(ref tx) = *guard {
-                            let _ = tx.try_send(capture_frame);
-                        }
+                let capture_frame = ProfilerCaptureFrame {
+                    image: profile_img,
+                    detected_bar_top: det_bar_top,
+                    detected_bar_bottom: det_bar_bottom,
+                    detected_fish: det_fish,
+                };
+
+                if let Ok(guard) = self.profiler_capture_tx.lock() {
+                    if let Some(ref tx) = *guard {
+                        let _ = tx.try_send(capture_frame);
                     }
                 }
             }
         }
+    }
 
-        // 6. Drain human override channel (fish button clicks)
-        if let Some(ref rx) = human_override_rx {
+    /// Drain human override channel (fish button clicks).
+    fn drain_human_override(&mut self) {
+        if let Some(ref rx) = self.human_override_rx {
             while let Ok(pressed) = rx.try_recv() {
-                human_pressing = pressed;
+                self.human_pressing = pressed;
             }
         }
+    }
 
-        // 7. Automation: controller + brain + human override dispatch
+    /// Run the automation tick: controller state machine + brain + human override dispatch.
+    /// Returns (ctrl_phase_str, brain_name_str, brain_action_str, brain_debug_info).
+    fn tick_automation(
+        &mut self,
+        vision_result: &VisionResult,
+    ) -> (String, String, String, Option<brain::BrainDebugInfo>) {
         let mut ctrl_phase_str = String::new();
         let mut brain_name_str = String::new();
         let mut brain_action_str = String::new();
         let mut brain_debug_info: Option<brain::BrainDebugInfo> = None;
 
-        if let Some(ref mut ctrl) = controller {
-            // Build VisionSignals from VisionResult
+        if let Some(ref mut ctrl) = self.controller {
             let signals = VisionSignals {
                 bite_detected: vision_result.bite_detected,
                 skill_check_active: vision_result.skill_check.is_some(),
                 progress: vision_result.skill_check.as_ref().map(|sc| sc.progress),
             };
 
-            // Track phase before update to detect transitions
             let prev_phase = ctrl.phase();
-
-            // Update controller state machine
             let ctrl_action = ctrl.update(&signals);
             let cur_phase = ctrl.phase();
             ctrl_phase_str = cur_phase.to_string();
 
-            // Handle controller actions (cast/hook/collect + safety overrides)
             let mut ctrl_override = false;
             if let Some(action) = ctrl_action {
-                // During SkillCheck shadow mode, human has full control — skip controller actions
-                let in_shadow = brain.as_ref().map_or(false, |b| b.is_shadow());
+                let in_shadow = self.brain.as_ref().map_or(false, |b| b.is_shadow());
                 if cur_phase == FishingPhase::SkillCheck && in_shadow {
                     tracing::debug!("Shadow mode: skipping controller action {:?}", action);
-                } else if let Some(ref mut client) = input_client {
+                } else if let Some(ref mut client) = self.input_client {
                     tracing::debug!(phase = %cur_phase, ?action, "Controller action");
                     match action {
                         crate::brain::Action::Press => {
                             if cur_phase == FishingPhase::SkillCheck {
-                                // During SkillCheck, controller only issues safety releases.
-                                // A press here is unexpected — use raw press.
                                 if let Err(e) = client.press() { tracing::warn!("press failed: {:#}", e); }
                             } else {
-                                // Cast/hook/collect: atomic click (50ms hold)
                                 if let Err(e) = client.click() { tracing::warn!("click failed: {:#}", e); }
                             }
                         }
@@ -445,8 +452,6 @@ async fn game_loop(
                             if let Err(e) = client.release() { tracing::warn!("release failed: {:#}", e); }
                         }
                     }
-                    // If controller issued an action during SkillCheck, it's a safety
-                    // override — skip the brain's action this frame.
                     if cur_phase == FishingPhase::SkillCheck {
                         ctrl_override = true;
                     }
@@ -455,47 +460,38 @@ async fn game_loop(
                 }
             }
 
-            // Human override dispatch: outside SkillCheck, fish button clicks
-            // go directly to the game window as press/release events.
             if cur_phase != FishingPhase::SkillCheck {
-                if human_override_rx.is_some() {
-                    // We already drained above; just apply current state.
-                    // Only act when human is actively overriding (pressing the fish button).
-                    if human_pressing {
-                        if let Some(ref mut client) = input_client {
+                if self.human_override_rx.is_some() {
+                    if self.human_pressing {
+                        if let Some(ref mut client) = self.input_client {
                             if let Err(e) = client.press() { tracing::warn!("press failed: {:#}", e); }
                         }
                     } else {
-                        // Release only if we were pressing (InputClient idempotency handles this)
-                        if let Some(ref mut client) = input_client {
+                        if let Some(ref mut client) = self.input_client {
                             if let Err(e) = client.release() { tracing::warn!("release failed: {:#}", e); }
                         }
                     }
                 }
             }
 
-            // During SKILL_CHECK, always run the brain (for learning + debug overlay).
-            // Only skip sending its action when the controller safety-overrides.
             if cur_phase == FishingPhase::SkillCheck {
                 if let Some(ref sc) = vision_result.skill_check {
-                    if let Some(ref mut br) = brain {
-                        // Notify brain of human input for DAgger training data.
-                        // This latches shadow mode on first press.
-                        if human_override_rx.is_some() {
-                            br.notify_human_input(human_pressing);
+                    if let Some(ref mut br) = self.brain {
+                        if self.human_override_rx.is_some() {
+                            br.notify_human_input(self.human_pressing);
                         }
 
                         brain_name_str = br.name().to_string();
 
                         let input = brain::SkillCheckInput {
-                            bar_top: sc.bar_top,
-                            bar_position: sc.bar_position,
-                            bar_bottom: sc.bar_bottom,
-                            bar_velocity: sc.bar_velocity,
-                            bar_acceleration: sc.bar_acceleration,
-                            dot_position: sc.dot_position,
-                            dot_velocity: sc.dot_velocity,
-                            dot_acceleration: sc.dot_acceleration,
+                            bar_top: sc.bar.top,
+                            bar_position: sc.bar.position,
+                            bar_bottom: sc.bar.bottom,
+                            bar_velocity: sc.bar.velocity,
+                            bar_acceleration: sc.bar.acceleration,
+                            dot_position: sc.fish.position,
+                            dot_velocity: sc.fish.velocity,
+                            dot_acceleration: sc.fish.acceleration,
                             progress: sc.progress,
                         };
 
@@ -503,21 +499,17 @@ async fn game_loop(
                         brain_action_str = format!("{:?}", action);
                         brain_debug_info = br.debug_info();
 
-                        // Dispatch action: human's in shadow mode, brain's otherwise.
-                        // InputClient idempotency prevents duplicate press/release.
                         if !ctrl_override {
                             if br.is_shadow() {
-                                // Shadow mode: send human's press/release state
-                                if let Some(ref mut client) = input_client {
-                                    if human_pressing {
+                                if let Some(ref mut client) = self.input_client {
+                                    if self.human_pressing {
                                         if let Err(e) = client.press() { tracing::warn!("press failed: {:#}", e); }
                                     } else {
                                         if let Err(e) = client.release() { tracing::warn!("release failed: {:#}", e); }
                                     }
                                 }
                             } else {
-                                // Normal mode: send brain's action
-                                if let Some(ref mut client) = input_client {
+                                if let Some(ref mut client) = self.input_client {
                                     match action {
                                         brain::Action::Press => { if let Err(e) = client.press() { tracing::warn!("press failed: {:#}", e); } }
                                         brain::Action::Release => { if let Err(e) = client.release() { tracing::warn!("release failed: {:#}", e); } }
@@ -529,12 +521,10 @@ async fn game_loop(
                 }
             }
 
-            // Detect transition OUT of skill check (fires once)
             if prev_phase == FishingPhase::SkillCheck && cur_phase != FishingPhase::SkillCheck {
-                let was_shadow = brain.as_ref().map_or(false, |b| b.is_shadow());
+                let was_shadow = self.brain.as_ref().map_or(false, |b| b.is_shadow());
 
-                // Release mouse if anything was pressing (brain or human)
-                if let Some(ref mut client) = input_client {
+                if let Some(ref mut client) = self.input_client {
                     if client.is_pressed() {
                         if let Err(e) = client.release() { tracing::warn!("release failed: {:#}", e); }
                         if !was_shadow && cur_phase == FishingPhase::Lost {
@@ -543,19 +533,16 @@ async fn game_loop(
                     }
                 }
 
-                // Always reset brain state for next round
-                if let Some(ref mut br) = brain {
+                if let Some(ref mut br) = self.brain {
                     br.end_round();
                 }
 
-                // Reset human pressing state after round ends
-                human_pressing = false;
+                self.human_pressing = false;
             }
         } else {
-            // No controller/brain — human override still sends clicks to game
-            if human_override_rx.is_some() {
-                if let Some(ref mut client) = input_client {
-                    if human_pressing {
+            if self.human_override_rx.is_some() {
+                if let Some(ref mut client) = self.input_client {
+                    if self.human_pressing {
                         if let Err(e) = client.press() { tracing::warn!("press failed: {:#}", e); }
                     } else {
                         if let Err(e) = client.release() { tracing::warn!("release failed: {:#}", e); }
@@ -564,7 +551,51 @@ async fn game_loop(
             }
         }
 
-        // 8. Build detection-focused status (fallback when no automation)
+        (ctrl_phase_str, brain_name_str, brain_action_str, brain_debug_info)
+    }
+
+    /// Write the agent live data snapshot for the annotator UI.
+    fn update_agent_live(
+        &self,
+        vision_result: &VisionResult,
+        ctrl_phase_str: &str,
+        brain_action_str: &str,
+        brain_debug_info: &Option<brain::BrainDebugInfo>,
+    ) {
+        if let Ok(mut live) = self.agent_live.lock() {
+            live.fps = self.current_fps;
+            live.inference_ms = vision_result.inference_ms;
+            live.controller_phase = ctrl_phase_str.to_string();
+            if let Some(ref sc) = vision_result.skill_check {
+                live.bar_position = sc.bar.position;
+                live.bar_top = sc.bar.top;
+                live.bar_bottom = sc.bar.bottom;
+                live.bar_velocity = sc.bar.velocity;
+                live.bar_acceleration = sc.bar.acceleration;
+                live.fish_position = sc.fish.position;
+                live.fish_velocity = sc.fish.velocity;
+                live.fish_acceleration = sc.fish.acceleration;
+                live.progress = sc.progress;
+                live.brain_prob = brain_debug_info.as_ref().map_or(0.0, |d| d.prob);
+                live.action_pressing = brain_action_str == "Press";
+                live.raw_bar_position = sc.raw.bar_position;
+                live.raw_bar_top = sc.raw.bar_top;
+                live.raw_bar_bottom = sc.raw.bar_bottom;
+                live.raw_dot_position = sc.raw.dot_position;
+            }
+        }
+    }
+
+    /// Build and send the overlay state (non-blocking).
+    fn send_overlay(
+        &self,
+        vision_result: &VisionResult,
+        frame: &Arc<RgbImage>,
+        ctrl_phase_str: String,
+        brain_name_str: String,
+        brain_action_str: String,
+        brain_debug_info: Option<brain::BrainDebugInfo>,
+    ) {
         let phase = if !ctrl_phase_str.is_empty() {
             ctrl_phase_str.clone()
         } else if vision_result.skill_check.is_some() {
@@ -575,49 +606,73 @@ async fn game_loop(
             "detecting".to_string()
         };
 
-        // 8b. Write agent live data snapshot for annotator UI
-        if let Ok(mut live) = agent_live.lock() {
-            live.fps = current_fps;
-            live.inference_ms = vision_result.inference_ms;
-            live.controller_phase = ctrl_phase_str.clone();
-            if let Some(ref sc) = vision_result.skill_check {
-                live.bar_position = sc.bar_position;
-                live.bar_top = sc.bar_top;
-                live.bar_bottom = sc.bar_bottom;
-                live.bar_velocity = sc.bar_velocity;
-                live.bar_acceleration = sc.bar_acceleration;
-                live.fish_position = sc.dot_position;
-                live.fish_velocity = sc.dot_velocity;
-                live.fish_acceleration = sc.dot_acceleration;
-                live.progress = sc.progress;
-                live.brain_prob = brain_debug_info.as_ref().map_or(0.0, |d| d.prob);
-                live.action_pressing = brain_action_str == "Press";
-                live.raw_bar_position = sc.raw_bar_position;
-                live.raw_bar_top = sc.raw_bar_top;
-                live.raw_bar_bottom = sc.raw_bar_bottom;
-                live.raw_dot_position = sc.raw_dot_position;
-            }
-        }
-
-        // 9. Send overlay update (non-blocking)
         let mut overlay_state = build_overlay_state(
             vision_result,
             &phase,
-            current_fps,
-            &frame,
-            window_geom.as_ref(),
+            self.current_fps,
+            frame,
+            self.window_geom.as_ref(),
         );
         overlay_state.controller_phase = ctrl_phase_str;
         overlay_state.brain_name = brain_name_str;
         overlay_state.brain_action = brain_action_str;
         overlay_state.brain_debug = brain_debug_info;
-        let _ = overlay_tx.try_send(overlay_state);
+        let _ = self.overlay_tx.try_send(overlay_state);
     }
 
-    tracing::info!("Game loop shutting down");
-    tracing::info!(frames = frame_count, "Final statistics");
+    /// Main loop: orchestrates frame acquisition, vision, automation, and overlay.
+    async fn run(&mut self) -> Result<()> {
+        // Mark initial values as seen so that changed() only fires on actual updates.
+        let _ = self.shutdown_rx.borrow_and_update();
+        let _ = self.frame_rx.borrow_and_update();
 
-    Ok(())
+        tracing::debug!("Game loop started (stream-driven)");
+
+        loop {
+            tokio::select! {
+                result = self.frame_rx.changed() => {
+                    if result.is_err() {
+                        break;
+                    }
+                },
+                result = self.shutdown_rx.changed() => {
+                    if result.is_err() || *self.shutdown_rx.borrow_and_update() {
+                        break;
+                    }
+                },
+            }
+
+            if *self.shutdown_rx.borrow() {
+                break;
+            }
+
+            let (frame, timestamp) = self.acquire_frame();
+
+            if !self.dispatch_vision(&frame, timestamp) {
+                break;
+            }
+
+            // Clone the latest vision result to avoid borrowing self immutably
+            // across mutable method calls.
+            let vision_result = self.last_vision.clone().unwrap_or_default();
+
+            self.update_window_geometry();
+            self.update_fps(&frame, &vision_result);
+            self.maybe_capture_profiler(&vision_result, timestamp);
+            self.drain_human_override();
+
+            let (ctrl_phase_str, brain_name_str, brain_action_str, brain_debug_info) =
+                self.tick_automation(&vision_result);
+
+            self.update_agent_live(&vision_result, &ctrl_phase_str, &brain_action_str, &brain_debug_info);
+            self.send_overlay(&vision_result, &frame, ctrl_phase_str, brain_name_str, brain_action_str, brain_debug_info);
+        }
+
+        tracing::info!("Game loop shutting down");
+        tracing::info!(frames = self.frame_count, "Final statistics");
+
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -815,14 +870,14 @@ fn build_overlay_state(
 
         // Player bar center (white line)
         shapes.push(DetectedShape {
-            vertices: bar_hline(sk, sc_state.bar_position),
+            vertices: bar_hline(sk, sc_state.bar.position),
             color: (1.0, 1.0, 1.0, 0.9),
             label: None,
         });
 
         // Fish dot (red line)
         shapes.push(DetectedShape {
-            vertices: bar_hline(sk, sc_state.dot_position),
+            vertices: bar_hline(sk, sc_state.fish.position),
             color: (1.0, 0.2, 0.2, 0.9),
             label: None,
         });
@@ -863,35 +918,35 @@ fn build_overlay_state(
         let mut strips = Vec::new();
 
         // Skill bar strip
-        if !sc_state.debug_skill_strip.is_empty() {
+        if !sc_state.debug.skill_strip.is_empty() {
             let mut markers = vec![
                 DebugMarker {
-                    row: sc_state.debug_skill_bar_top_row,
+                    row: sc_state.debug.skill_bar_top_row,
                     color: (1.0, 1.0, 1.0, 0.9),
                     label: Some("bt".into()),
                 },
                 DebugMarker {
-                    row: sc_state.debug_skill_bar_bottom_row,
+                    row: sc_state.debug.skill_bar_bottom_row,
                     color: (1.0, 1.0, 1.0, 0.9),
                     label: Some("bb".into()),
                 },
                 DebugMarker {
-                    row: sc_state.debug_skill_dot_row,
+                    row: sc_state.debug.skill_dot_row,
                     color: (1.0, 0.2, 1.0, 0.9),
                     label: Some("fish".into()),
                 },
             ];
             markers.sort_by_key(|m| m.row);
 
-            let skill_grid = if sc_state.debug_skill_grid.is_empty() {
+            let skill_grid = if sc_state.debug.skill_grid.is_empty() {
                 None
             } else {
-                Some(sc_state.debug_skill_grid.clone())
+                Some(sc_state.debug.skill_grid.clone())
             };
 
             strips.push(DebugStrip {
                 label: "skill".into(),
-                pixels: sc_state.debug_skill_strip.clone(),
+                pixels: sc_state.debug.skill_strip.clone(),
                 secondary_pixels: None,
                 pixel_grid: skill_grid,
                 markers,
@@ -899,35 +954,35 @@ fn build_overlay_state(
         }
 
         // Progress bar strip with green classification mask side-by-side
-        if !sc_state.debug_progress_strip.is_empty() {
+        if !sc_state.debug.progress_strip.is_empty() {
             let mut markers = vec![
                 DebugMarker {
-                    row: sc_state.debug_progress_gauge_top,
+                    row: sc_state.debug.progress_gauge_top,
                     color: (0.0, 1.0, 1.0, 0.9),
                     label: Some("gt".into()),
                 },
                 DebugMarker {
-                    row: sc_state.debug_progress_gauge_bottom,
+                    row: sc_state.debug.progress_gauge_bottom,
                     color: (0.0, 1.0, 1.0, 0.9),
                     label: Some("gb".into()),
                 },
                 DebugMarker {
-                    row: sc_state.debug_progress_fill_row,
+                    row: sc_state.debug.progress_fill_row,
                     color: (0.1, 1.0, 0.3, 0.9),
                     label: Some(format!("{:.0}%", sc_state.progress * 100.0)),
                 },
             ];
             markers.sort_by_key(|m| m.row);
 
-            let secondary = if sc_state.debug_progress_green_mask.is_empty() {
+            let secondary = if sc_state.debug.progress_green_mask.is_empty() {
                 None
             } else {
-                Some(sc_state.debug_progress_green_mask.clone())
+                Some(sc_state.debug.progress_green_mask.clone())
             };
 
             strips.push(DebugStrip {
                 label: "prog".into(),
-                pixels: sc_state.debug_progress_strip.clone(),
+                pixels: sc_state.debug.progress_strip.clone(),
                 secondary_pixels: secondary,
                 pixel_grid: None,
                 markers,

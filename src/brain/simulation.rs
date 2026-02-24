@@ -926,11 +926,17 @@ fn save_genome_to_model(genome: &[f32], model_path: &std::path::Path, _sim_cfg: 
     ];
 
     {
-        let data = brain.varmap().data().lock().unwrap();
+        let data = brain.varmap().data().lock().unwrap_or_else(|e| e.into_inner());
         for (name, shape, start, end) in specs {
             if let Some(var) = data.get(*name) {
                 let slice = &genome[*start..*end];
-                let t = Tensor::from_slice(slice, *shape, &device).unwrap();
+                let t = match Tensor::from_slice(slice, *shape, &device) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        tracing::warn!("GA save: failed to create tensor for '{}': {}", name, e);
+                        continue;
+                    }
+                };
                 let _ = var.set(&t);
             } else {
                 tracing::warn!("GA save: variable '{}' not found in VarMap", name);
@@ -939,10 +945,18 @@ fn save_genome_to_model(genome: &[f32], model_path: &std::path::Path, _sim_cfg: 
 
         // Zero out critic weights (GA doesn't train critic; PPO will fine-tune)
         if let Some(var) = data.get("critic.weight") {
-            let _ = var.set(&Tensor::zeros(&[1, 16], DType::F32, &device).unwrap());
+            if let Ok(z) = Tensor::zeros(&[1, 16], DType::F32, &device) {
+                let _ = var.set(&z);
+            } else {
+                tracing::warn!("GA save: failed to create zero tensor for critic.weight");
+            }
         }
         if let Some(var) = data.get("critic.bias") {
-            let _ = var.set(&Tensor::zeros(&[1], DType::F32, &device).unwrap());
+            if let Ok(z) = Tensor::zeros(&[1], DType::F32, &device) {
+                let _ = var.set(&z);
+            } else {
+                tracing::warn!("GA save: failed to create zero tensor for critic.bias");
+            }
         }
     }
 

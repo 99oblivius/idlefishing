@@ -225,7 +225,7 @@ pub fn load_dataset(
     let mut all_labels: Vec<[f32; 3]> = Vec::new();
 
     for frame_path in &frame_paths {
-        let stem = frame_path.file_stem().unwrap().to_string_lossy();
+        let stem = frame_path.file_stem().unwrap_or_default().to_string_lossy();
         let label_path = labels_dir.join(format!("{}.json", stem));
         if !label_path.exists() {
             continue;
@@ -350,7 +350,7 @@ pub fn prepare_profiler_dataset(
     frame_files.sort();
 
     for frame_path in &frame_files {
-        let stem = frame_path.file_stem().unwrap().to_string_lossy();
+        let stem = frame_path.file_stem().unwrap_or_default().to_string_lossy();
 
         // Skip augmented files
         if PROFILER_AUG_SUFFIXES.iter().any(|suf| stem.ends_with(suf)) {
@@ -409,8 +409,8 @@ pub fn prepare_profiler_dataset(
 
     let copy_pairs = |pairs: &[(std::path::PathBuf, std::path::PathBuf)], subset: &str| -> anyhow::Result<()> {
         for (frame_path, label_path) in pairs {
-            let fname = frame_path.file_name().unwrap();
-            let lname = label_path.file_name().unwrap();
+            let fname = frame_path.file_name().context("frame path has no file name")?;
+            let lname = label_path.file_name().context("label path has no file name")?;
             std::fs::copy(frame_path, frames_dir.join(subset).join(fname))?;
             std::fs::copy(label_path, labels_dir.join(subset).join(lname))?;
         }
@@ -430,8 +430,8 @@ pub fn prepare_profiler_dataset(
     let mut aug_count = 0u32;
 
     for (frame_path, label_path) in train_pairs {
-        let stem = frame_path.file_stem().unwrap().to_string_lossy().to_string();
-        let ext = frame_path.extension().unwrap().to_string_lossy().to_string();
+        let stem = frame_path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+        let ext = frame_path.extension().unwrap_or_default().to_string_lossy().to_string();
 
         let img = image::open(frame_path)
             .with_context(|| format!("opening {} for augmentation", frame_path.display()))?;

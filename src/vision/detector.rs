@@ -353,7 +353,7 @@ impl YoloDetector {
     /// Non-maximum suppression by IoU
     fn nms(detections: &mut Vec<Detection>, iou_threshold: f32) {
         // Sort by confidence (descending)
-        detections.sort_by(|a, b| b.confidence.partial_cmp(&a.confidence).unwrap());
+        detections.sort_by(|a, b| b.confidence.partial_cmp(&a.confidence).unwrap_or(std::cmp::Ordering::Equal));
 
         let mut keep = vec![true; detections.len()];
 
@@ -437,7 +437,7 @@ impl YoloDetector {
         let best_bite = detections
             .iter()
             .filter(|d| d.class == DetectionClass::Bite)
-            .max_by(|a, b| a.confidence.partial_cmp(&b.confidence).unwrap());
+            .max_by(|a, b| a.confidence.partial_cmp(&b.confidence).unwrap_or(std::cmp::Ordering::Equal));
 
         if let Some(bite) = best_bite {
             let [cx, cy, w, h] = bite.bbox;
@@ -453,12 +453,12 @@ impl YoloDetector {
         let best_skill = detections
             .iter()
             .filter(|d| d.class == DetectionClass::SkillBar)
-            .max_by(|a, b| a.confidence.partial_cmp(&b.confidence).unwrap());
+            .max_by(|a, b| a.confidence.partial_cmp(&b.confidence).unwrap_or(std::cmp::Ordering::Equal));
 
         let best_progress = detections
             .iter()
             .filter(|d| d.class == DetectionClass::ProgressBar)
-            .max_by(|a, b| a.confidence.partial_cmp(&b.confidence).unwrap());
+            .max_by(|a, b| a.confidence.partial_cmp(&b.confidence).unwrap_or(std::cmp::Ordering::Equal));
 
         if let (Some(skill), Some(progress)) = (best_skill, best_progress) {
             result.bar_pair = Some(BarPair {

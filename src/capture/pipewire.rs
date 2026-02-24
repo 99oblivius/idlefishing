@@ -411,6 +411,7 @@ fn build_format_params() -> Vec<u8> {
         std::io::Cursor::new(Vec::new()),
         &spa::pod::Value::Object(obj),
     )
+    // SAFETY: static struct — serialization failure is a build bug
     .expect("Failed to serialize format params")
     .0
     .into_inner()
@@ -473,5 +474,6 @@ fn buffer_to_rgb(
         }
     }
 
+    // SAFETY: rgb_buf is computed as w*h*3 on lines above — size always matches
     RgbImage::from_raw(width, height, rgb_buf).expect("Buffer size mismatch in RGB conversion")
 }
